@@ -9,35 +9,51 @@ import (
 	"testing"
 )
 
+const (
+	regionBegin = "// README:begin"
+	regionEnd   = "// README:end"
+)
+
 // TestREADMESnippetsMatchExamples keeps the README quick start in step with the
-// compiled examples: every paragraph of every Go snippet in the README must
-// appear verbatim (ignoring indentation) in one of the example files.
+// compiled examples, ignoring indentation, in both directions:
+//   - every paragraph of every Go snippet in the README must appear verbatim in
+//     one of the example files, and every import line in one of their imports;
+//   - every paragraph between README:begin and README:end markers in the example
+//     files must appear verbatim in the README, so a deletion is caught too.
 func TestREADMESnippetsMatchExamples(t *testing.T) {
 	readme := readFile(t, "../../README.md")
-	examples := []string{
-		normalize(readFile(t, "example_test.go")),
-		normalize(readFile(t, "../../kurrentdb/example_test.go")),
+	exampleFiles := []string{
+		readFile(t, "example_test.go"),
+		readFile(t, "../../kurrentdb/example_test.go"),
+	}
+	examples := make([]string, len(exampleFiles))
+	for i, file := range exampleFiles {
+		examples[i] = normalize(file)
 	}
 
 	for _, block := range goBlocks(readme) {
-		// The imports block lists the union of both examples' imports.
-		if strings.HasPrefix(block, "import (") {
-			continue
-		}
-		for _, paragraph := range strings.Split(block, "\n\n") {
-			want := normalize(paragraph)
-			if strings.TrimSpace(want) == "" {
-				continue
-			}
-			found := false
-			for _, example := range examples {
-				if strings.Contains(example, want) {
-					found = true
-					break
+		if imports, ok := strings.CutPrefix(block, "import ("); ok {
+			for _, line := range strings.Split(strings.TrimSuffix(imports, ")"), "\n") {
+				if want := normalize(line); strings.TrimSpace(want) != "" && !containsAny(examples, want) {
+					t.Errorf("README import not found in the example tests: %s", strings.TrimSpace(line))
 				}
 			}
-			if !found {
+			continue
+		}
+		for _, paragraph := range paragraphs(block) {
+			if !containsAny(examples, normalize(paragraph)) {
 				t.Errorf("README snippet not found in the example tests:\n%s", paragraph)
+			}
+		}
+	}
+
+	normalizedReadme := normalize(readme)
+	for _, file := range exampleFiles {
+		for _, region := range regions(t, file) {
+			for _, paragraph := range paragraphs(region) {
+				if !strings.Contains(normalizedReadme, normalize(paragraph)) {
+					t.Errorf("example code not found in the README:\n%s", paragraph)
+				}
 			}
 		}
 	}
@@ -62,10 +78,63 @@ func goBlocks(markdown string) []string {
 	return blocks
 }
 
+// regions returns the code between README:begin and README:end marker lines.
+func regions(t *testing.T, source string) []string {
+	t.Helper()
+	var (
+		result  []string
+		current []string
+		inside  bool
+	)
+	for _, line := range strings.Split(source, "\n") {
+		switch strings.TrimSpace(line) {
+		case regionBegin:
+			if inside {
+				t.Fatalf("nested %s", regionBegin)
+			}
+			inside, current = true, nil
+		case regionEnd:
+			if !inside {
+				t.Fatalf("%s without %s", regionEnd, regionBegin)
+			}
+			inside = false
+			result = append(result, strings.Join(current, "\n"))
+		default:
+			if inside {
+				current = append(current, line)
+			}
+		}
+	}
+	if inside {
+		t.Fatalf("%s without %s", regionBegin, regionEnd)
+	}
+	return result
+}
+
+// paragraphs splits code on blank lines, dropping empty paragraphs.
+func paragraphs(code string) []string {
+	var result []string
+	for _, paragraph := range strings.Split(code, "\n\n") {
+		if strings.TrimSpace(paragraph) != "" {
+			result = append(result, paragraph)
+		}
+	}
+	return result
+}
+
+func containsAny(texts []string, want string) bool {
+	for _, text := range texts {
+		if strings.Contains(text, want) {
+			return true
+		}
+	}
+	return false
+}
+
 // normalize trims each line and wraps the result in newlines, so that
 // strings.Contains matches whole lines regardless of indentation.
 func normalize(text string) string {
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(strings.TrimSpace(text), "\n")
 	for i, line := range lines {
 		lines[i] = strings.TrimSpace(line)
 	}

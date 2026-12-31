@@ -4,7 +4,8 @@
 // The example in this file mirrors the KurrentDB parts of the README quick
 // start. When you change one, change the other so the README keeps compiling;
 // core/command/readme_test.go fails if a README snippet no longer appears
-// verbatim here or in core/command/example_test.go.
+// verbatim here or in core/command/example_test.go, or if code between
+// README:begin and README:end markers no longer appears in the README.
 // It has no Output comment, so `go test` compiles it but does not run it: it
 // needs a live KurrentDB server.
 
@@ -23,6 +24,7 @@ import (
 	kdb "github.com/eventuous/eventuous-go/kurrentdb"
 )
 
+// README:begin
 type RoomBooked struct {
 	BookingID string `json:"bookingId"`
 	RoomID    string `json:"roomId"`
@@ -51,9 +53,11 @@ func bookingFold(state BookingState, event any) BookingState {
 	}
 }
 
+// README:end
+
 func Example_quickStart() {
 	// README: Register event types
-
+	// README:begin
 	types := codec.NewTypeMap()
 	if err := errors.Join(
 		codec.Register[RoomBooked](types, "RoomBooked"),
@@ -62,9 +66,10 @@ func Example_quickStart() {
 		panic(err)
 	}
 	jsonCodec := codec.NewJSON(types)
+	// README:end
 
 	// README: Create a command service
-
+	// README:begin
 	ctx := context.Background()
 
 	// Connect to KurrentDB
@@ -77,12 +82,13 @@ func Example_quickStart() {
 		panic(err)
 	}
 	eventStore := kdb.NewStore(client, jsonCodec)
+	// README:end
 
 	svc := command.New[BookingState](eventStore, eventStore, types, bookingFold, BookingState{})
 	_ = svc
 
 	// README: Subscribe to events
-
+	// README:begin
 	sub := kdb.NewCatchUp(client, jsonCodec, "MyProjection",
 		kdb.FromAll(),
 		kdb.WithHandler(subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
@@ -95,4 +101,5 @@ func Example_quickStart() {
 	if err := sub.Start(ctx); err != nil {
 		panic(err)
 	}
+	// README:end
 }

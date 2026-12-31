@@ -4,7 +4,8 @@
 // The examples in this file mirror the README quick start. When you change
 // one, change the other so the README keeps compiling; readme_test.go fails if
 // a README snippet no longer appears verbatim here or in
-// kurrentdb/example_test.go.
+// kurrentdb/example_test.go, or if code between README:begin and README:end
+// markers no longer appears in the README.
 
 package command_test
 
@@ -20,8 +21,8 @@ import (
 	"github.com/eventuous/eventuous-go/core/test/memstore"
 )
 
-// README: Define events and state
-
+// README: Define events, state and commands
+// README:begin
 type RoomBooked struct {
 	BookingID string `json:"bookingId"`
 	RoomID    string `json:"roomId"`
@@ -55,7 +56,10 @@ type BookRoom struct {
 	RoomID    string
 }
 
-// README: Register event types
+// README:end
+
+// The README registers the same types in its "Register event types" snippet,
+// mirrored in kurrentdb/example_test.go.
 
 func newTypes() *codec.TypeMap {
 	types := codec.NewTypeMap()
@@ -74,6 +78,7 @@ func Example_functionalService() {
 	types := newTypes()
 	eventStore := memstore.New()
 
+	// README:begin
 	// Functional command service — state in, events out
 	svc := command.New[BookingState](eventStore, eventStore, types, bookingFold, BookingState{})
 
@@ -94,13 +99,15 @@ func Example_functionalService() {
 		fmt.Println("Recorded", change.EventType) // Recorded RoomBooked
 	}
 	fmt.Printf("%+v\n", result.State) // {ID:123 RoomID:room-42 Active:true}
+	// README:end
+
 	// Output:
 	// Recorded RoomBooked
 	// {ID:123 RoomID:room-42 Active:true}
 }
 
 // README: Aggregate style (optional)
-
+// README:begin
 func bookRoom(agg *aggregate.Aggregate[BookingState], bookingID, roomID string) error {
 	if err := agg.EnsureNew(); err != nil {
 		return err
@@ -109,11 +116,14 @@ func bookRoom(agg *aggregate.Aggregate[BookingState], bookingID, roomID string) 
 	return nil
 }
 
+// README:end
+
 func Example_aggregateService() {
 	ctx := context.Background()
 	types := newTypes()
 	eventStore := memstore.New()
 
+	// README:begin
 	svc := command.NewAggregateService[BookingState](eventStore, eventStore, types, bookingFold, BookingState{})
 
 	command.OnAggregate(svc, command.AggregateHandler[BookRoom, BookingState]{
@@ -123,6 +133,7 @@ func Example_aggregateService() {
 			return bookRoom(agg, cmd.BookingID, cmd.RoomID)
 		},
 	})
+	// README:end
 
 	result, err := svc.Handle(ctx, BookRoom{BookingID: "123", RoomID: "room-42"})
 	if err != nil {
