@@ -190,6 +190,34 @@ func TestWithRetry_Cancellation(t *testing.T) {
 	}
 }
 
+// TestWithRetry_SubscriptionDeadline checks that a handler timeout is retried
+// only while the subscription context is live: once its deadline passes,
+// retrying stops.
+func TestWithRetry_SubscriptionDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	var calls atomic.Int32
+	h := subscription.WithRetry(5, subscription.RetryBackoff(subscription.ConstantBackoff(time.Hour)))(
+		failingHandler(&calls, context.DeadlineExceeded, context.DeadlineExceeded),
+	)
+
+	done := make(chan error, 1)
+	go func() { done <- h.HandleEvent(ctx, makeMsg("test-1")) }()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got error %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WithRetry did not return after the subscription deadline")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("got %d calls, want 1", got)
+	}
+}
+
 // TestWithRetry_CancelledWhenTimerFires covers the timer and ctx.Done() being
 // ready at the same time: the handler must not run again.
 func TestWithRetry_CancelledWhenTimerFires(t *testing.T) {
