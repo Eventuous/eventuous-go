@@ -40,4 +40,6 @@ func NewCodec() codec.Codec {
 func RunAll(t *testing.T, cfg Config) {
 	t.Run("ConsumeProducedEvents", func(t *testing.T) { TestConsumeProducedEvents(t, cfg) })
 	t.Run("ResumeFromCheckpoint", func(t *testing.T) { TestResumeFromCheckpoint(t, cfg) })
+	t.Run("OutOfOrderCompletion", func(t *testing.T) { TestOutOfOrderCompletion(t, cfg) })
+	t.Run("CheckpointStopsAtGap", func(t *testing.T) { TestCheckpointStopsAtGap(t, cfg) })
 }

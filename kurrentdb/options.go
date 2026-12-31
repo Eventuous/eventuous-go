@@ -4,6 +4,8 @@
 package kurrentdb
 
 import (
+	"time"
+
 	"github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
 
 	eventuous "github.com/eventuous/eventuous-go/core"
@@ -14,10 +16,18 @@ type catchUpConfig struct {
 	stream          *eventuous.StreamName // nil = $all
 	handler         subscription.EventHandler
 	checkpointStore subscription.CheckpointStore
+	commitBatchSize int
+	commitInterval  time.Duration
 	middleware      []subscription.Middleware
 	resolveLinkTos  bool
 	filter          *kurrentdb.SubscriptionFilter
 }
+
+// Checkpoint commit defaults, the same as .NET Eventuous.
+const (
+	defaultCommitBatchSize = 100
+	defaultCommitInterval  = 5 * time.Second
+)
 
 // CatchUpOption configures a CatchUp subscription.
 type CatchUpOption func(*catchUpConfig)
@@ -47,6 +57,17 @@ func WithHandler(h subscription.EventHandler) CatchUpOption {
 func WithCheckpointStore(cs subscription.CheckpointStore) CatchUpOption {
 	return func(c *catchUpConfig) {
 		c.checkpointStore = cs
+	}
+}
+
+// WithCheckpointCommit sets how often the checkpoint is stored: after batchSize events
+// are handled, or after interval, whichever comes first. Zero disables that limit; both
+// zero stores after every event. The default is 100 events or 5 seconds. The last
+// position is always stored when the subscription stops.
+func WithCheckpointCommit(batchSize int, interval time.Duration) CatchUpOption {
+	return func(c *catchUpConfig) {
+		c.commitBatchSize = batchSize
+		c.commitInterval = interval
 	}
 }
 

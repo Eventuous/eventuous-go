@@ -223,3 +223,31 @@ func TestCommitter_OutOfOrder(t *testing.T) {
 		t.Errorf("after seq 2 fills gap: expected position 300, got %v", pos)
 	}
 }
+
+// TestCommitter_IntervalKeepsTicking verifies that the interval flush keeps running after
+// a tick with nothing to store, and stops after Close.
+func TestCommitter_IntervalKeepsTicking(t *testing.T) {
+	store := newMemCheckpointStore()
+	committer := subscription.NewCheckpointCommitter(store, "sub-tick", 1000, 20*time.Millisecond)
+
+	// Let a tick pass with nothing to store.
+	time.Sleep(50 * time.Millisecond)
+
+	ctx := context.Background()
+	if err := committer.Commit(ctx, 7, 1); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if pos := store.getPosition("sub-tick"); pos != nil && *pos == 7 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("interval flush did not store the position")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := committer.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}

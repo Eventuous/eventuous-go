@@ -29,6 +29,7 @@ type CheckpointCommitter struct {
 	count             int               // events accumulated since last actual store
 	lastCommitTime    time.Time
 	timer             *time.Timer
+	closed            bool
 }
 
 // NewCheckpointCommitter creates a committer.
@@ -50,9 +51,10 @@ func NewCheckpointCommitter(
 	}
 
 	if interval > 0 {
-		c.timer = time.AfterFunc(interval, func() {
-			_ = c.Flush(context.Background())
-		})
+		// Under the lock, as the timer callback reads c.timer.
+		c.mu.Lock()
+		c.timer = time.AfterFunc(interval, c.flushOnTimer)
+		c.mu.Unlock()
 	}
 
 	return c
@@ -147,10 +149,21 @@ func (c *CheckpointCommitter) storeUncommittedLocked(ctx context.Context) error 
 	c.lastCommitTime = time.Now()
 
 	// Reset the timer if interval-based flushing is configured.
-	if c.interval > 0 && c.timer != nil {
+	if c.timer != nil && !c.closed {
 		c.timer.Reset(c.interval)
 	}
 	return nil
+}
+
+// flushOnTimer stores the frontier and re-arms the timer, also when there was nothing
+// to store, so positions acknowledged later are still stored within the interval.
+func (c *CheckpointCommitter) flushOnTimer() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_ = c.storeUncommittedLocked(context.Background())
+	if !c.closed {
+		c.timer.Reset(c.interval)
+	}
 }
 
 // Flush forces an immediate commit of the highest contiguous position.
@@ -163,6 +176,7 @@ func (c *CheckpointCommitter) Flush(ctx context.Context) error {
 // Close stops the timer and flushes.
 func (c *CheckpointCommitter) Close(ctx context.Context) error {
 	c.mu.Lock()
+	c.closed = true
 	if c.timer != nil {
 		c.timer.Stop()
 	}

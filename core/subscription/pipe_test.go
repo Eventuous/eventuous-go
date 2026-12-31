@@ -1,0 +1,370 @@
+// Copyright (C) Eventuous HQ OÜ. All rights reserved
+// Licensed under the Apache License, Version 2.0.
+
+package subscription_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/eventuous/eventuous-go/core/subscription"
+)
+
+// settlements records the acks and nacks a pipe makes.
+type settlements struct {
+	mu     sync.Mutex
+	acked  []uint64 // sequences, in ack order
+	nacked []error
+	signal chan struct{}
+}
+
+func newSettlements() *settlements {
+	return &settlements{signal: make(chan struct{}, 1000)}
+}
+
+func (s *settlements) ack(_ context.Context, msg *subscription.ConsumeContext) error {
+	s.mu.Lock()
+	s.acked = append(s.acked, msg.Sequence)
+	s.mu.Unlock()
+	s.signal <- struct{}{}
+	return nil
+}
+
+func (s *settlements) nack(_ context.Context, _ *subscription.ConsumeContext, err error) {
+	s.mu.Lock()
+	s.nacked = append(s.nacked, err)
+	s.mu.Unlock()
+	s.signal <- struct{}{}
+}
+
+func (s *settlements) ackCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.acked)
+}
+
+func (s *settlements) ackOrder() []uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]uint64(nil), s.acked...)
+}
+
+func (s *settlements) nackErrors() []error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]error(nil), s.nacked...)
+}
+
+// waitAcked waits until n messages are acknowledged.
+func (s *settlements) waitAcked(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for s.ackCount() < n {
+		select {
+		case <-s.signal:
+		case <-deadline:
+			t.Fatalf("timeout: %d of %d messages acknowledged", s.ackCount(), n)
+		}
+	}
+}
+
+func TestPipe_SynchronousHandler(t *testing.T) {
+	wantErr := errors.New("boom")
+
+	tests := []struct {
+		name      string
+		err       error
+		wantAcks  int
+		wantNacks int
+	}{
+		{name: "success acks", err: nil, wantAcks: 1},
+		{name: "failure nacks", err: wantErr, wantNacks: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
+				return tt.err
+			})
+			pipe := subscription.NewPipe(h)
+			acks := newSettlements()
+			pipe.Send(context.Background(), makeMsg("test-1"), acks.ack, acks.nack)
+			pipe.Wait()
+
+			if got := acks.ackCount(); got != tt.wantAcks {
+				t.Errorf("acks = %d, want %d", got, tt.wantAcks)
+			}
+			if got := len(acks.nackErrors()); got != tt.wantNacks {
+				t.Errorf("nacks = %d, want %d", got, tt.wantNacks)
+			}
+		})
+	}
+}
+
+// TestPipe_AckErrorFails verifies that a failing ack fails the message.
+func TestPipe_AckErrorFails(t *testing.T) {
+	ackErr := errors.New("checkpoint store down")
+	pipe := subscription.NewPipe(noopHandler())
+	var got error
+	pipe.Send(context.Background(), makeMsg("test-1"),
+		func(context.Context, *subscription.ConsumeContext) error { return ackErr },
+		func(_ context.Context, _ *subscription.ConsumeContext, err error) { got = err },
+	)
+	pipe.Wait()
+	if !errors.Is(got, ackErr) {
+		t.Errorf("nack error = %v, want %v", got, ackErr)
+	}
+}
+
+// TestPipe_OutOfOrderCompletion verifies that each message is acknowledged once, when its
+// own handler finishes, whatever the order.
+func TestPipe_OutOfOrderCompletion(t *testing.T) {
+	const total = 5
+	gates := make([]chan struct{}, total+1)
+	for i := range gates {
+		gates[i] = make(chan struct{})
+	}
+
+	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		<-gates[msg.Sequence]
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pipe := subscription.NewPipe(subscription.Chain(h, subscription.WithConcurrency(total)))
+	acks := newSettlements()
+	for i := 1; i <= total; i++ {
+		msg := makeMsg("test-1")
+		msg.Sequence = uint64(i)
+		pipe.Send(ctx, msg, acks.ack, acks.nack)
+	}
+
+	for i := total; i >= 1; i-- {
+		close(gates[i])
+		acks.waitAcked(t, total-i+1)
+	}
+	cancel()
+	pipe.Wait()
+
+	order := acks.ackOrder()
+	for i, seq := range order {
+		if want := uint64(total - i); seq != want {
+			t.Fatalf("ack order = %v, want reverse", order)
+		}
+	}
+}
+
+// TestPipe_NestedAsyncSettlesOnce verifies that a message passing through concurrency and
+// then partitioning is settled once, after the partition worker is done with it.
+func TestPipe_NestedAsyncSettlesOnce(t *testing.T) {
+	wantErr := errors.New("boom")
+
+	tests := []struct {
+		name      string
+		err       error
+		wantAcks  int
+		wantNacks int
+	}{
+		{name: "success", err: nil, wantAcks: 1},
+		{name: "failure", err: wantErr, wantNacks: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var handled atomic.Bool
+			h := subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
+				<-release
+				handled.Store(true)
+				return tt.err
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			chain := subscription.Chain(h,
+				subscription.WithConcurrency(2),
+				subscription.WithPartitioning(2, nil),
+			)
+			pipe := subscription.NewPipe(chain)
+
+			var acks, nacks atomic.Int32
+			var settledEarly atomic.Bool
+			settled := make(chan struct{}, 2)
+			pipe.Send(ctx, makeMsg("test-1"),
+				func(context.Context, *subscription.ConsumeContext) error {
+					settledEarly.Store(!handled.Load())
+					acks.Add(1)
+					settled <- struct{}{}
+					return nil
+				},
+				func(context.Context, *subscription.ConsumeContext, error) {
+					settledEarly.Store(!handled.Load())
+					nacks.Add(1)
+					settled <- struct{}{}
+				},
+			)
+
+			// The concurrency worker has handed off to the partition by now or soon; nothing
+			// may settle before the handler is released.
+			select {
+			case <-settled:
+				t.Fatal("message settled before the handler finished")
+			case <-time.After(50 * time.Millisecond):
+			}
+			close(release)
+			<-settled
+			cancel()
+			pipe.Wait()
+
+			if settledEarly.Load() {
+				t.Error("message settled before the handler finished")
+			}
+			if got := int(acks.Load()); got != tt.wantAcks {
+				t.Errorf("acks = %d, want %d", got, tt.wantAcks)
+			}
+			if got := int(nacks.Load()); got != tt.wantNacks {
+				t.Errorf("nacks = %d, want %d", got, tt.wantNacks)
+			}
+		})
+	}
+}
+
+// TestPipe_StoppingDropsMessages verifies that messages still being handled or queued when
+// the context is cancelled are neither acknowledged nor failed, and that Wait returns.
+func TestPipe_StoppingDropsMessages(t *testing.T) {
+	var calls atomic.Int32
+	h := subscription.HandlerFunc(func(ctx context.Context, _ *subscription.ConsumeContext) error {
+		calls.Add(1)
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	pipe := subscription.NewPipe(subscription.Chain(h, subscription.WithConcurrency(1)))
+	acks := newSettlements()
+	for range 5 {
+		pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack)
+	}
+	cancel()
+
+	waited := make(chan struct{})
+	go func() {
+		pipe.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after cancellation")
+	}
+
+	if n := acks.ackCount(); n != 0 {
+		t.Errorf("acks = %d, want 0", n)
+	}
+	if errs := acks.nackErrors(); len(errs) != 0 {
+		t.Errorf("nacks = %v, want none", errs)
+	}
+	if n := calls.Load(); n > 1 {
+		t.Errorf("handler called %d times, want queued messages dropped without handling", n)
+	}
+}
+
+// TestPipe_HandlerDefers verifies that a handler can finish a message after returning.
+func TestPipe_HandlerDefers(t *testing.T) {
+	finish := make(chan func(error), 1)
+	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		finish <- msg.Defer()
+		return nil
+	})
+
+	pipe := subscription.NewPipe(h)
+	acks := newSettlements()
+	pipe.Send(context.Background(), makeMsg("test-1"), acks.ack, acks.nack)
+
+	if acks.ackCount() != 0 {
+		t.Fatal("acknowledged before the deferred part finished")
+	}
+	done := <-finish
+	done(nil)
+	done(nil) // ignored
+	pipe.Wait()
+
+	if n := acks.ackCount(); n != 1 {
+		t.Errorf("acks = %d, want 1", n)
+	}
+}
+
+// TestDefer_WithoutPipe verifies that Defer is harmless when the handler is called directly.
+func TestDefer_WithoutPipe(t *testing.T) {
+	makeMsg("test-1").Defer()(errors.New("ignored"))
+}
+
+// TestPipe_CommitsGapFreePosition wires a pipe to a CheckpointCommitter and completes
+// messages out of order: the stored checkpoint never passes an unfinished message.
+func TestPipe_CommitsGapFreePosition(t *testing.T) {
+	gates := map[uint64]chan struct{}{}
+	for seq := uint64(1); seq <= 4; seq++ {
+		gates[seq] = make(chan struct{})
+	}
+	h := subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		select {
+		case <-gates[msg.Sequence]:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+
+	store := newMemCheckpointStore()
+	committer := subscription.NewCheckpointCommitter(store, "sub", 1, 0)
+	ack := func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		return committer.Commit(ctx, msg.Position, msg.Sequence)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	pipe := subscription.NewPipe(subscription.Chain(h, subscription.WithConcurrency(4)))
+	for seq := uint64(1); seq <= 4; seq++ {
+		msg := makeMsg("test-1")
+		msg.Sequence = seq
+		msg.Position = seq * 10
+		pipe.Send(ctx, msg, ack, nil)
+	}
+
+	waitPosition := func(want uint64) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if pos := store.getPosition("sub"); pos != nil && *pos == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("checkpoint = %v, want %d", store.getPosition("sub"), want)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	close(gates[2])
+	close(gates[4])
+	time.Sleep(20 * time.Millisecond)
+	if pos := store.getPosition("sub"); pos != nil {
+		t.Fatalf("checkpoint = %d with sequence 1 unfinished", *pos)
+	}
+	close(gates[1])
+	waitPosition(20)
+
+	// Sequence 3 never finishes: stopping drops it and the checkpoint stays before it.
+	cancel()
+	pipe.Wait()
+	if err := committer.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitPosition(20)
+}

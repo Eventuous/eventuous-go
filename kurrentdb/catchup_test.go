@@ -5,6 +5,7 @@ package kurrentdb_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -277,5 +278,117 @@ func TestCatchUp_Stream_ResumesFromCheckpoint(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Error("Start did not return after context cancellation")
+	}
+}
+
+// TestCatchUp_Concurrent_CommitsLastPosition runs the handler through WithConcurrency and
+// WithPartitioning, so events complete out of order, and checks that stopping stores the
+// last position once every event is handled.
+func TestCatchUp_Concurrent_CommitsLastPosition(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	const total = 20
+	stream := eventuous.NewStreamName("CatchUpConcurrent", uuid.New().String())
+	appendTestEvents(t, s, stream, total)
+
+	var handled sync.WaitGroup
+	handled.Add(total)
+	slow := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		// Earlier events take longer, so later ones finish first.
+		time.Sleep(time.Duration(total-msg.Position) * time.Millisecond)
+		handled.Done()
+		return nil
+	})
+
+	cpStore := newMemCheckpointStore()
+	sub := kdb.NewCatchUp(client, c, "test-concurrent-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(slow),
+		kdb.WithCheckpointStore(cpStore),
+		kdb.WithMiddleware(
+			subscription.WithConcurrency(4),
+			subscription.WithPartitioning(4, func(msg *subscription.ConsumeContext) string {
+				return fmt.Sprint(msg.Position)
+			}),
+		),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	allHandled := make(chan struct{})
+	go func() {
+		handled.Wait()
+		close(allHandled)
+	}()
+	select {
+	case <-allHandled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("events were not handled")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Start returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after context cancellation")
+	}
+
+	cp, _ := cpStore.GetCheckpoint(context.Background(), "test-concurrent-sub")
+	if cp.Position == nil || *cp.Position != total-1 {
+		t.Fatalf("checkpoint = %v, want %d", cp.Position, total-1)
+	}
+}
+
+// TestCatchUp_HandlerError_Stops checks that a handler error stops the subscription with
+// that error, and the checkpoint stays before the failed event.
+func TestCatchUp_HandlerError_Stops(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	stream := eventuous.NewStreamName("CatchUpFail", uuid.New().String())
+	appendTestEvents(t, s, stream, 5)
+
+	wantErr := errors.New("projection failed")
+	failing := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		if msg.Position == 3 {
+			return wantErr
+		}
+		return nil
+	})
+
+	cpStore := newMemCheckpointStore()
+	sub := kdb.NewCatchUp(client, c, "test-fail-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(failing),
+		kdb.WithCheckpointStore(cpStore),
+		kdb.WithMiddleware(subscription.WithConcurrency(2)),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Start returned %v, want %v", err, wantErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return after the handler failed")
+	}
+
+	cp, _ := cpStore.GetCheckpoint(context.Background(), "test-fail-sub")
+	if cp.Position != nil && *cp.Position >= 3 {
+		t.Fatalf("checkpoint = %d, want before the failed event at 3", *cp.Position)
 	}
 }

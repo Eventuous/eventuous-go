@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
@@ -69,6 +70,18 @@ func (s *Persistent) Start(ctx context.Context) error {
 		return fmt.Errorf("kurrentdb: persistent subscription %q: connect: %w", s.id, err)
 	}
 	defer sub.Close()
+
+	// Events are settled from the workers of asynchronous middleware, and the client's
+	// Ack and Nack are not safe to call concurrently.
+	var settleMu sync.Mutex
+	runCtx, stop := context.WithCancel(ctx)
+	pipe := subscription.NewPipe(handler)
+	defer func() {
+		// Before sub.Close: events still being handled are dropped, not acked, and the
+		// server delivers them again.
+		stop()
+		pipe.Wait()
+	}()
 
 	s.logger.Info("persistent subscription started",
 		"stream", s.streamName(),
@@ -159,28 +172,35 @@ func (s *Persistent) Start(ctx context.Context) error {
 			SubscriptionID: s.id,
 		}
 
-		if err := handler.HandleEvent(ctx, consumeCtx); err != nil {
-			// Handler failed: nack with retry.
-			s.logger.Debug("handler error, nacking event",
-				"eventType", recorded.EventType,
-				"position", position,
-				"error", err,
-			)
-			if nackErr := sub.Nack(err.Error(), kurrentdb.NackActionRetry, resolved); nackErr != nil {
-				s.logger.Debug("failed to nack event",
-					"eventType", recorded.EventType,
-					"error", nackErr,
-				)
-			}
-		} else {
+		ack := func(context.Context, *subscription.ConsumeContext) error {
 			// Handler succeeded: ack the event.
+			settleMu.Lock()
+			defer settleMu.Unlock()
 			if ackErr := sub.Ack(resolved); ackErr != nil {
 				s.logger.Debug("failed to ack event",
 					"eventType", recorded.EventType,
 					"error", ackErr,
 				)
 			}
+			return nil
 		}
+		nack := func(_ context.Context, _ *subscription.ConsumeContext, err error) {
+			// Handler failed: nack with retry.
+			s.logger.Debug("handler error, nacking event",
+				"eventType", recorded.EventType,
+				"position", position,
+				"error", err,
+			)
+			settleMu.Lock()
+			defer settleMu.Unlock()
+			if nackErr := sub.Nack(err.Error(), kurrentdb.NackActionRetry, resolved); nackErr != nil {
+				s.logger.Debug("failed to nack event",
+					"eventType", recorded.EventType,
+					"error", nackErr,
+				)
+			}
+		}
+		pipe.Send(runCtx, consumeCtx, ack, nack)
 	}
 }
 

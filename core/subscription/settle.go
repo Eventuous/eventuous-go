@@ -1,0 +1,120 @@
+// Copyright (C) Eventuous HQ OÜ. All rights reserved
+// Licensed under the Apache License, Version 2.0.
+
+package subscription
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+)
+
+// AckFunc acknowledges that a message was handled. An error from it fails the message.
+type AckFunc func(ctx context.Context, msg *ConsumeContext) error
+
+// NackFunc reports that handling a message failed.
+type NackFunc func(ctx context.Context, msg *ConsumeContext, err error)
+
+// Pipe passes messages to a handler and settles each one once, when it is fully handled,
+// even if asynchronous middleware or the handler finish it after Send has returned.
+// Subscriptions use it instead of calling the handler directly.
+type Pipe struct {
+	handler EventHandler
+	pending sync.WaitGroup
+}
+
+// NewPipe creates a pipe for the given handler chain.
+func NewPipe(handler EventHandler) *Pipe {
+	return &Pipe{handler: handler}
+}
+
+// Send runs the handler for msg and returns once the handler has returned, which for
+// asynchronous middleware means once the message is queued. It blocks while their buffers
+// are full.
+//
+// The message is settled once: with ack when every worker that took it is done, or with
+// nack as soon as one of them fails. A message that is still being handled when ctx is
+// cancelled is neither acknowledged nor failed, so it is delivered again next time.
+// Either callback may be nil.
+func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack NackFunc) {
+	p.pending.Add(1)
+	msg.settlement = &settlement{ctx: ctx, ack: ack, nack: nack, release: p.pending.Done}
+	done := msg.Defer()
+	done(p.handler.HandleEvent(ctx, msg))
+}
+
+// Wait blocks until every message passed to Send is settled or dropped. Cancel the context
+// given to Send first, so that asynchronous middleware stops taking new work.
+func (p *Pipe) Wait() {
+	p.pending.Wait()
+}
+
+// Defer tells the pipe that msg is still being handled after HandleEvent returns.
+// Call the returned function exactly once with the outcome; the message is settled when
+// every deferred part, and HandleEvent itself, are done. Later calls are ignored.
+//
+// Without a Pipe (a handler called directly) Defer returns a function that does nothing.
+func (m *ConsumeContext) Defer() func(err error) {
+	s := m.settlement
+	if s == nil {
+		return func(error) {}
+	}
+	s.workers.Add(1)
+	var once sync.Once
+	return func(err error) {
+		once.Do(func() { s.end(m, err) })
+	}
+}
+
+// settlement tracks the workers handling one message, after AsyncConsumeContext in .NET Eventuous.
+type settlement struct {
+	ctx     context.Context
+	ack     AckFunc
+	nack    NackFunc
+	release func()
+
+	workers atomic.Int32
+	settled atomic.Bool
+}
+
+// end records that one worker is done with msg.
+func (s *settlement) end(msg *ConsumeContext, err error) {
+	if err != nil {
+		if s.stopping(err) {
+			// Never decided: don't ack, so it is delivered again.
+			s.settled.Store(true)
+		} else if s.trySettle() {
+			// A failure is final, no need to wait for the other workers.
+			s.fail(msg, err)
+		}
+	}
+
+	if s.workers.Add(-1) != 0 {
+		return
+	}
+	defer s.release()
+
+	if !s.trySettle() || s.ack == nil {
+		return
+	}
+	if ackErr := s.ack(s.ctx, msg); ackErr != nil && !s.stopping(ackErr) {
+		s.fail(msg, ackErr)
+	}
+}
+
+func (s *settlement) trySettle() bool {
+	return s.settled.CompareAndSwap(false, true)
+}
+
+func (s *settlement) fail(msg *ConsumeContext, err error) {
+	if s.nack != nil {
+		s.nack(s.ctx, msg, err)
+	}
+}
+
+// stopping reports whether err is the subscription stopping rather than the message failing.
+func (s *settlement) stopping(err error) bool {
+	ctxErr := s.ctx.Err()
+	return ctxErr != nil && errors.Is(err, ctxErr)
+}

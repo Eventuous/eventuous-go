@@ -49,53 +49,29 @@ func WithLogging(logger *slog.Logger) Middleware {
 	}
 }
 
-// WithConcurrency processes events concurrently up to the given limit.
-// Uses a semaphore channel to bound concurrency. The handler blocks until
-// the event is actually processed, preserving error semantics needed for
-// correct checkpointing and ack/nack.
+// WithConcurrency hands events off to up to limit goroutines and returns without
+// waiting for them, so the subscription can receive the next event. HandleEvent blocks
+// while limit*10 events are queued. Each event is settled when the handler is done with
+// it (see Pipe), so events complete, and are acknowledged, out of order.
+//
+// Workers start on the first event and stop when that event's context is cancelled.
+// Middleware before this one in Chain sees HandleEvent return at hand-off; put logging
+// and tracing after it.
 func WithConcurrency(limit int) Middleware {
 	return func(next EventHandler) EventHandler {
-		sem := make(chan struct{}, limit)
-
-		return HandlerFunc(func(ctx context.Context, msg *ConsumeContext) error {
-			// Acquire semaphore slot (blocks when at limit).
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-
-			errCh := make(chan error, 1)
-			go func() {
-				defer func() { <-sem }() // release slot
-				errCh <- next.HandleEvent(ctx, msg)
-			}()
-
-			select {
-			case err := <-errCh:
-				return err
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
+		w := newAsyncWorker(next, limit, limit*asyncBufferPerWorker)
+		return HandlerFunc(w.send)
 	}
 }
 
-// partitionWork is a unit of work sent to a partition goroutine.
-type partitionWork struct {
-	ctx     context.Context
-	msg     *ConsumeContext
-	errChan chan error
-}
-
-// WithPartitioning distributes events across N goroutines by partition key.
-// keyFunc extracts the partition key from a ConsumeContext; nil defaults to
-// stream name. Events with the same key always go to the same partition so
-// ordering is preserved per key.
+// WithPartitioning distributes events across count goroutines by partition key and
+// returns without waiting for them, like WithConcurrency. keyFunc extracts the partition
+// key from a ConsumeContext; nil defaults to stream name. Events with the same key always
+// go to the same partition, which handles them one at a time, so ordering is preserved
+// per key. HandleEvent blocks while the partition has 10 events queued.
 //
-// The partition goroutines are started lazily on the first HandleEvent call
-// and run until their input channels are closed (i.e. the returned handler is
-// garbage-collected) or the context passed to HandleEvent is cancelled.
+// An event that passes through several asynchronous middleware is settled once, when the
+// last of them is done with it.
 func WithPartitioning(count int, keyFunc func(*ConsumeContext) string) Middleware {
 	if keyFunc == nil {
 		keyFunc = func(msg *ConsumeContext) string {
@@ -104,63 +80,93 @@ func WithPartitioning(count int, keyFunc func(*ConsumeContext) string) Middlewar
 	}
 
 	return func(next EventHandler) EventHandler {
-		channels := make([]chan partitionWork, count)
-		for i := range channels {
-			channels[i] = make(chan partitionWork, 64)
-		}
-
-		var once sync.Once
-		var workerCtx context.Context
-		var cancelWorkers context.CancelFunc
-
-		startWorkers := func(ctx context.Context) {
-			once.Do(func() {
-				workerCtx, cancelWorkers = context.WithCancel(ctx)
-				for i := range channels {
-					ch := channels[i]
-					go func() {
-						for work := range ch {
-							err := next.HandleEvent(work.ctx, work.msg)
-							work.errChan <- err
-						}
-					}()
-				}
-				// Stop workers when the parent context is cancelled.
-				go func() {
-					<-workerCtx.Done()
-					cancelWorkers()
-					for _, ch := range channels {
-						close(ch)
-					}
-				}()
-			})
+		partitions := make([]*asyncWorker, count)
+		for i := range partitions {
+			partitions[i] = newAsyncWorker(next, 1, asyncBufferPerWorker)
 		}
 
 		return HandlerFunc(func(ctx context.Context, msg *ConsumeContext) error {
-			startWorkers(ctx)
-
-			key := keyFunc(msg)
-			partition := hashKey(key, count)
-
-			errChan := make(chan error, 1)
-			work := partitionWork{ctx: ctx, msg: msg, errChan: errChan}
-
-			select {
-			case channels[partition] <- work:
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-workerCtx.Done():
-				return workerCtx.Err()
-			}
-
-			select {
-			case err := <-errChan:
-				return err
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+			return partitions[hashKey(keyFunc(msg), count)].send(ctx, msg)
 		})
 	}
+}
+
+// asyncBufferPerWorker is how many events can wait for each worker goroutine.
+const asyncBufferPerWorker = 10
+
+// asyncWork is an event queued for an asyncWorker.
+type asyncWork struct {
+	ctx  context.Context
+	msg  *ConsumeContext
+	done func(error)
+}
+
+// asyncWorker runs the next handler on a fixed number of goroutines fed by a bounded
+// queue, after AsyncHandlingFilter in .NET Eventuous.
+type asyncWorker struct {
+	next        EventHandler
+	concurrency int
+	queue       chan asyncWork
+	start       sync.Once
+
+	// mu guards closing the queue: senders hold it for reading, so the queue is never
+	// closed under a send.
+	mu     sync.RWMutex
+	closed bool
+}
+
+func newAsyncWorker(next EventHandler, concurrency, buffer int) *asyncWorker {
+	return &asyncWorker{
+		next:        next,
+		concurrency: concurrency,
+		queue:       make(chan asyncWork, buffer),
+	}
+}
+
+// send queues msg and returns. It blocks while the queue is full.
+func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
+	w.start.Do(func() { w.run(ctx) })
+
+	// Before queueing, as a worker can be done with the message before the send returns.
+	done := msg.Defer()
+
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	if w.closed {
+		done(context.Canceled)
+		return context.Canceled
+	}
+	select {
+	case w.queue <- asyncWork{ctx: ctx, msg: msg, done: done}:
+		return nil
+	case <-ctx.Done():
+		done(ctx.Err())
+		return ctx.Err()
+	}
+}
+
+// run starts the goroutines, which stop once ctx is cancelled and the queue is drained.
+func (w *asyncWorker) run(ctx context.Context) {
+	for range w.concurrency {
+		go func() {
+			for work := range w.queue {
+				// Queued before the stop: drop it without handling, it was never decided.
+				if err := work.ctx.Err(); err != nil {
+					work.done(err)
+					continue
+				}
+				work.done(w.next.HandleEvent(work.ctx, work.msg))
+			}
+		}()
+	}
+	go func() {
+		<-ctx.Done()
+		w.mu.Lock()
+		w.closed = true
+		close(w.queue)
+		w.mu.Unlock()
+	}()
 }
 
 // hashKey returns a partition index in [0, count) for the given key using FNV-1a.
