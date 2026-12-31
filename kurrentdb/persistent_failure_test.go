@@ -180,9 +180,12 @@ func TestPersistent_FailureStrategy(t *testing.T) {
 			return nil
 		})
 
+		// A short message timeout makes the server redeliver the event if it was
+		// neither acked nor nacked.
 		sub := kdb.NewPersistent(client, c, group,
 			kdb.PersistentFromStream(stream),
 			kdb.PersistentWithHandler(handler),
+			kdb.PersistentWithMessageTimeout(time.Second),
 			kdb.PersistentWithFailureStrategy(func(_ error, retryCount int) kdb.FailureAction {
 				mu.Lock()
 				retryCounts = append(retryCounts, retryCount)
@@ -197,8 +200,9 @@ func TestPersistent_FailureStrategy(t *testing.T) {
 			defer mu.Unlock()
 			return len(deliveries) >= 2
 		})
-		// Give the server time to redeliver the skipped event, if it were to.
-		time.Sleep(2 * time.Second)
+		// Wait past the message timeout so a skipped event that wasn't nacked
+		// would be delivered again.
+		time.Sleep(4 * time.Second)
 
 		mu.Lock()
 		defer mu.Unlock()

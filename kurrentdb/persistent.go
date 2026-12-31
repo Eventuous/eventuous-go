@@ -12,6 +12,7 @@ import (
 	"math"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
 
@@ -59,8 +60,9 @@ func (s *Persistent) Start(ctx context.Context) error {
 	// Build handler chain with middleware.
 	handler := subscription.Chain(s.config.handler, s.config.middleware...)
 
-	if s.config.messageTimeout < 0 || s.config.messageTimeout.Milliseconds() > math.MaxInt32 {
-		return fmt.Errorf("kurrentdb: persistent subscription %q: message timeout %s is out of range", s.id, s.config.messageTimeout)
+	// The server takes whole milliseconds, and 0 means no timeout.
+	if timeout := s.config.messageTimeout; timeout < 0 || (timeout > 0 && timeout < time.Millisecond) || timeout.Milliseconds() > math.MaxInt32 {
+		return fmt.Errorf("kurrentdb: persistent subscription %q: message timeout %s is out of range", s.id, timeout)
 	}
 
 	// Try to create the persistent subscription (auto-create if not exists).

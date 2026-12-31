@@ -171,8 +171,9 @@ func PersistentWithMaxRetryCount(count int32) PersistentOption {
 }
 
 // PersistentWithMessageTimeout sets how long the server waits for an ack or
-// nack before it retries an event. Default: 30 seconds. It applies only when
-// the group is created.
+// nack before it retries an event. Default: 30 seconds. Zero disables the
+// timeout; a timeout below one millisecond is rejected by Start. It applies
+// only when the group is created.
 func PersistentWithMessageTimeout(timeout time.Duration) PersistentOption {
 	return func(c *persistentConfig) {
 		c.messageTimeout = timeout

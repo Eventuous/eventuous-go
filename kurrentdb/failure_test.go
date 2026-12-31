@@ -45,6 +45,7 @@ func TestPersistent_MessageTimeoutOutOfRange(t *testing.T) {
 		{"above int32 milliseconds", 50 * 24 * time.Hour},
 		{"negative", -time.Second},
 		{"negative below a millisecond", -time.Nanosecond},
+		{"positive below a millisecond", 500 * time.Microsecond},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
