@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
 
@@ -17,6 +18,9 @@ import (
 	"github.com/eventuous/eventuous-go/core/codec"
 	"github.com/eventuous/eventuous-go/core/subscription"
 )
+
+// checkpointFlushTimeout bounds storing the last checkpoint when a catch-up subscription stops.
+const checkpointFlushTimeout = 10 * time.Second
 
 // Compile-time interface check.
 var _ subscription.Subscription = (*CatchUp)(nil)
@@ -109,7 +113,10 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 		if committer == nil {
 			return
 		}
-		if closeErr := committer.Close(context.WithoutCancel(ctx)); closeErr != nil && err == nil {
+		// Not cancelled with the run, but bounded, so a stuck store cannot hold Start.
+		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(ctx), checkpointFlushTimeout)
+		defer cancelFlush()
+		if closeErr := committer.Close(flushCtx); closeErr != nil && err == nil {
 			err = fmt.Errorf("kurrentdb: catch-up subscription %q: store checkpoint: %w", s.id, closeErr)
 		}
 	}()

@@ -59,8 +59,8 @@ bounded channel and N goroutines.
 
 `HandleEvent` calls `msg.Defer(ctx)`, queues the message and returns `nil`. When the buffer is full it
 blocks, which is the back-pressure on the receive loop. Workers start on first use and stop when
-the context of that first call is cancelled; the chain is built per `Start`, so that is the run
-context. On cancellation the queue is closed under a lock that producers hold while sending, and
+the context given to `Pipe.Send` (the run context) is cancelled, not the context of a single handler
+call, which a middleware may have narrowed. On cancellation the queue is closed under a lock that producers hold while sending, and
 workers drain it, ending every queued message with the context error without calling the handler.
 That is what lets `Pipe.Wait` return.
 
@@ -78,7 +78,10 @@ Composing them:
   before the wait. `Defer` must be called before `HandleEvent` returns.
 - `WithConcurrency(n > 1)` then `WithPartitioning`: the concurrency workers have already lost receive
   order, and the partition cannot restore it. Such messages fail with `ErrUnorderedPartitioning`
-  rather than being silently reordered. The concurrency worker marks this in the context it passes on. `WithConcurrency(1)` keeps order and is allowed.
+  rather than being silently reordered.
+- `WithPartitioning(n > 1)` then another `WithPartitioning`: the outer one keeps order only per its
+  own key, so the inner one rejects an event whose key differs from the outer key
+  (`ErrUnorderedPartitioning`). Nesting on the same key is allowed. The concurrency worker marks this in the context it passes on. `WithConcurrency(1)` keeps order and is allowed.
 
 ## Checkpoints (catch-up)
 
@@ -96,7 +99,8 @@ cause and `Start` returns it. The receive loop checks the run context before dis
 the client can still return buffered events after cancellation. (A configurable failure strategy is out of scope.)
 
 Shutdown, whatever ended the loop: cancel the run context, `pipe.Wait()`, then `committer.Close`
-with a non-cancelled context, which flushes the last gap-free position.
+with a context that is not cancelled with the run but times out after 10 s, which flushes the last
+gap-free position without letting a stuck store hold `Start` forever.
 
 Committer fixes needed for this: the interval timer kept running only while there was something to
 store, and a timer flush racing `Close` could re-arm it. The timer now re-arms after every tick

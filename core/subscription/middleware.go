@@ -55,7 +55,8 @@ func WithLogging(logger *slog.Logger) Middleware {
 // while limit*10 events are queued. Each event is settled when the handler is done with
 // it (see Pipe), so events complete, and are acknowledged, out of order.
 //
-// Workers start on the first event and stop when that event's context is cancelled.
+// Workers start on the first event and stop when the context given to Pipe.Send is
+// cancelled (the event's own context when called without a Pipe).
 // Middleware before this one in Chain sees HandleEvent return at hand-off; put logging
 // and tracing after it.
 //
@@ -70,10 +71,11 @@ func WithConcurrency(limit int) Middleware {
 	}
 }
 
-// ErrUnorderedPartitioning fails an event that reaches WithPartitioning from a
-// WithConcurrency with a limit above 1, which has lost the receive order the partition
-// would keep per key.
-var ErrUnorderedPartitioning = errors.New("subscription: WithPartitioning after WithConcurrency cannot keep per-key order")
+// ErrUnorderedPartitioning fails an event that reaches WithPartitioning after receive
+// order was lost: from a WithConcurrency with a limit above 1, or from an outer
+// WithPartitioning with more than one partition whose key for the event differs, which
+// keeps order only per its own key. Nesting partitions on the same key is allowed.
+var ErrUnorderedPartitioning = errors.New("subscription: WithPartitioning cannot keep per-key order after a hand-off that lost it")
 
 // WithPartitioning distributes events across count goroutines by partition key and
 // returns without waiting for them, like WithConcurrency. keyFunc extracts the partition
@@ -103,13 +105,26 @@ func WithPartitioning(count int, keyFunc func(*ConsumeContext) string) Middlewar
 			if unordered, _ := ctx.Value(unorderedKey{}).(bool); unordered {
 				return ErrUnorderedPartitioning
 			}
-			return partitions[hashKey(keyFunc(msg), count)].send(ctx, msg)
+			key := keyFunc(msg)
+			// An outer partition keeps order per its own key only: merging its partitions
+			// by another key would interleave them in completion order.
+			if outer, ok := ctx.Value(partitionKeyKey{}).(string); ok && outer != key {
+				return ErrUnorderedPartitioning
+			}
+			if count > 1 {
+				ctx = context.WithValue(ctx, partitionKeyKey{}, key)
+			}
+			return partitions[hashKey(key, count)].send(ctx, msg)
 		})
 	}
 }
 
 // asyncBufferPerWorker is how many events can wait for each worker goroutine.
 const asyncBufferPerWorker = 10
+
+// partitionKeyKey carries, in the context of a handler call, the key of the outer
+// partition the event went through; order is kept only per that key.
+type partitionKeyKey struct{}
 
 // unorderedKey marks, in the context of a handler call, that the event was handed off by
 // a worker that does not keep receive order.
@@ -148,7 +163,14 @@ func newAsyncWorker(next EventHandler, concurrency, buffer int) *asyncWorker {
 
 // send queues msg and returns. It blocks while the queue is full.
 func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
-	w.start.Do(func() { w.run(ctx) })
+	w.start.Do(func() {
+		// Workers live as long as the subscription run, not a handler call's context.
+		life := ctx
+		if msg.settlement != nil {
+			life = msg.settlement.ctx
+		}
+		w.run(life)
+	})
 
 	// Before queueing, as a worker can be done with the message before the send returns.
 	done := msg.Defer(ctx)

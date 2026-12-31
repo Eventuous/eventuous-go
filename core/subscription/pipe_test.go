@@ -661,3 +661,105 @@ func TestPipe_NestedPartitionKeepsOuterScope(t *testing.T) {
 		}
 	}
 }
+
+// TestPipe_NestedPartitionKeys verifies that a partition nested in a multi-partition one
+// is allowed on the same key and rejects events whose key differs, as the outer
+// partitions would interleave that key in completion order.
+func TestPipe_NestedPartitionKeys(t *testing.T) {
+	byStream := func(msg *subscription.ConsumeContext) string { return msg.Stream.String() }
+	byType := func(msg *subscription.ConsumeContext) string { return msg.EventType }
+
+	tests := []struct {
+		name    string
+		inner   func(*subscription.ConsumeContext) string
+		wantErr error
+	}{
+		{name: "same key is allowed", inner: byStream, wantErr: nil},
+		{name: "different key is rejected", inner: byType, wantErr: subscription.ErrUnorderedPartitioning},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			chain := subscription.Chain(noopHandler(),
+				subscription.WithPartitioning(4, byStream),
+				subscription.WithPartitioning(4, tt.inner),
+			)
+			pipe := subscription.NewPipe(chain)
+			acks := newSettlements()
+			pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack)
+
+			deadline := time.After(5 * time.Second)
+			for acks.ackCount()+len(acks.nackErrors()) == 0 {
+				select {
+				case <-acks.signal:
+				case <-deadline:
+					t.Fatal("message was not settled")
+				}
+			}
+			cancel()
+			pipe.Wait()
+
+			errs := acks.nackErrors()
+			if tt.wantErr == nil {
+				if len(errs) != 0 || acks.ackCount() != 1 {
+					t.Errorf("acks = %d, nacks = %v, want one ack", acks.ackCount(), errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !errors.Is(errs[0], tt.wantErr) {
+				t.Errorf("nacks = %v, want %v", errs, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestPipe_WorkersOutliveHandlerContext verifies that asynchronous workers live as long
+// as the pipe's context, not the narrower context a middleware passed with the first event.
+func TestPipe_WorkersOutliveHandlerContext(t *testing.T) {
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	defer cancelFirst()
+
+	// The first event, which starts the workers, gets a narrower context.
+	narrowing := func(next subscription.EventHandler) subscription.EventHandler {
+		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+			if msg.Sequence == 1 {
+				ctx = firstCtx
+			}
+			return next.HandleEvent(ctx, msg)
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pipe := subscription.NewPipe(subscription.Chain(noopHandler(), narrowing, subscription.WithConcurrency(1)))
+	acks := newSettlements()
+	first := makeMsg("test-1")
+	first.Sequence = 1
+	pipe.Send(ctx, first, acks.ack, acks.nack)
+	acks.waitAcked(t, 1)
+
+	cancelFirst()
+	time.Sleep(10 * time.Millisecond) // a worker bound to firstCtx would close its queue now
+	second := makeMsg("test-1")
+	second.Sequence = 2
+	pipe.Send(ctx, second, acks.ack, acks.nack)
+
+	deadline := time.After(5 * time.Second)
+	for acks.ackCount()+len(acks.nackErrors()) < 2 {
+		select {
+		case <-acks.signal:
+		case <-deadline:
+			t.Fatal("second message was not settled")
+		}
+	}
+	cancel()
+	pipe.Wait()
+
+	if errs := acks.nackErrors(); len(errs) != 0 || acks.ackCount() != 2 {
+		t.Errorf("acks = %d, nacks = %v, want both acknowledged", acks.ackCount(), errs)
+	}
+}
