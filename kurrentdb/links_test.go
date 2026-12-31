@@ -33,6 +33,16 @@ func appendToCategory(t *testing.T, s *kdb.Store, n int) (eventuous.StreamName, 
 	return eventuous.StreamName("$ce-" + category), streams
 }
 
+// linkTo returns a link to the first event of the target stream.
+func linkTo(target eventuous.StreamName) kurrentdb.EventData {
+	return kurrentdb.EventData{
+		EventID:     uuid.New(),
+		EventType:   "$>",
+		ContentType: kurrentdb.ContentTypeBinary,
+		Data:        []byte(fmt.Sprintf("0@%s", target)),
+	}
+}
+
 // assertLinkedEvents checks that each event is the linked event from the
 // matching stream, positioned in the category stream.
 func assertLinkedEvents(t *testing.T, events []*subscription.ConsumeContext, streams []eventuous.StreamName) {
@@ -186,17 +196,9 @@ func TestStore_ReadEvents_SkipsLinkToDeletedEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	link := func(target eventuous.StreamName) kurrentdb.EventData {
-		return kurrentdb.EventData{
-			EventID:     uuid.New(),
-			EventType:   "$>",
-			ContentType: kurrentdb.ContentTypeBinary,
-			Data:        []byte(fmt.Sprintf("0@%s", target)),
-		}
-	}
 	links := eventuous.NewStreamName("Links", uuid.New().String())
 	_, err := client.AppendToStream(ctx, string(links), kurrentdb.AppendToStreamOptions{},
-		link(deleted), link(kept))
+		linkTo(deleted), linkTo(kept))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,5 +215,63 @@ func TestStore_ReadEvents_SkipsLinkToDeletedEvent(t *testing.T) {
 	}
 	if events[0].Position != 1 {
 		t.Errorf("expected Position 1, got %d", events[0].Position)
+	}
+
+	// A page of one reads past the dead link to the next live one.
+	events, err = s.ReadEvents(ctx, links, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Position != 1 {
+		t.Fatalf("expected one event at Position 1, got %+v", events)
+	}
+
+	// Reading past the end after a full page returns what was found.
+	events, err = s.ReadEvents(ctx, links, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Position != 1 {
+		t.Fatalf("expected one event at Position 1, got %+v", events)
+	}
+
+	// Backwards from the end, the dead link at 0 is skipped.
+	events, err = s.ReadEventsBackwards(ctx, links, ^uint64(0), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Position != 1 {
+		t.Fatalf("expected one event at Position 1, got %+v", events)
+	}
+}
+
+func TestStore_ReadEventsBackwards_ReadsPastLinkToDeletedEvent(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+	ctx := context.Background()
+
+	kept := eventuous.NewStreamName("LinkTarget", uuid.New().String())
+	deleted := eventuous.NewStreamName("LinkTarget", uuid.New().String())
+	appendTestEvents(t, s, kept, 1)
+	appendTestEvents(t, s, deleted, 1)
+	if err := s.DeleteStream(ctx, deleted, eventuous.ExpectedVersion(0)); err != nil {
+		t.Fatal(err)
+	}
+
+	links := eventuous.NewStreamName("Links", uuid.New().String())
+	_, err := client.AppendToStream(ctx, string(links), kurrentdb.AppendToStreamOptions{},
+		linkTo(kept), linkTo(deleted))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The last link is dead, so a page of one continues to the link at 0.
+	events, err := s.ReadEventsBackwards(ctx, links, ^uint64(0), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Position != 0 {
+		t.Fatalf("expected one event at Position 0, got %+v", events)
 	}
 }
