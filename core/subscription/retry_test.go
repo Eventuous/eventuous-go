@@ -202,13 +202,22 @@ func TestWithRetry_SubscriptionDeadline(t *testing.T) {
 		failingHandler(&calls, context.DeadlineExceeded, context.DeadlineExceeded),
 	)
 
-	done := make(chan error, 1)
-	go func() { done <- h.HandleEvent(ctx, makeMsg("test-1")) }()
+	type result struct{ err, ctxErr error }
+	done := make(chan result, 1)
+	go func() {
+		err := h.HandleEvent(ctx, makeMsg("test-1"))
+		done <- result{err: err, ctxErr: ctx.Err()}
+	}()
 
 	select {
-	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("got error %v, want context.DeadlineExceeded", err)
+	case r := <-done:
+		// The handler error is DeadlineExceeded too, so check separately
+		// that WithRetry waited for the subscription deadline to pass.
+		if !errors.Is(r.ctxErr, context.DeadlineExceeded) {
+			t.Fatalf("WithRetry returned before the subscription deadline (ctx.Err() = %v)", r.ctxErr)
+		}
+		if !errors.Is(r.err, context.DeadlineExceeded) {
+			t.Fatalf("got error %v, want context.DeadlineExceeded", r.err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("WithRetry did not return after the subscription deadline")
