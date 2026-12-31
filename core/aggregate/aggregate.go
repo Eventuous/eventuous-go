@@ -3,15 +3,19 @@
 
 package aggregate
 
-import "errors"
+import (
+	"fmt"
+
+	eventuous "github.com/eventuous/eventuous-go/core"
+)
 
 var (
 	// ErrAggregateExists is returned when a command requires the aggregate to be
-	// new, but it has already been persisted.
-	ErrAggregateExists = errors.New("aggregate: already exists")
+	// new, but it has already been persisted. It wraps eventuous.ErrStreamExists.
+	ErrAggregateExists = fmt.Errorf("aggregate: already exists: %w", eventuous.ErrStreamExists)
 	// ErrAggregateNotExists is returned when a command requires the aggregate to
-	// exist, but it has never been persisted.
-	ErrAggregateNotExists = errors.New("aggregate: does not exist")
+	// exist, but it has never been persisted. It wraps eventuous.ErrStreamNotFound.
+	ErrAggregateNotExists = fmt.Errorf("aggregate: does not exist: %w", eventuous.ErrStreamNotFound)
 )
 
 // Aggregate tracks state, pending changes, and version for optimistic concurrency.

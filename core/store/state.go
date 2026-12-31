@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	eventuous "github.com/eventuous/eventuous-go/core"
@@ -17,7 +18,7 @@ import (
 //
 // Behavior based on ExpectedState:
 //   - IsNew: stream must NOT exist. Returns zero state, nil events,
-//     VersionNoStream. If stream exists, returns error.
+//     VersionNoStream. If stream exists, returns ErrStreamExists.
 //   - IsExisting: stream MUST exist. Returns folded state, events,
 //     version = len(events)-1. If not found, returns ErrStreamNotFound.
 //   - IsAny: if stream exists, returns folded state; if not, returns zero
@@ -54,7 +55,7 @@ func LoadState[S any](
 	case eventuous.IsNew:
 		// Stream must NOT exist.
 		return zero, nil, eventuous.VersionNoStream,
-			errors.New("eventuous: stream already exists")
+			fmt.Errorf("%w: %q", eventuous.ErrStreamExists, stream)
 	}
 
 	// Fold events into state.

@@ -174,11 +174,12 @@ func (m Metadata) With(key string, value any) Metadata {
 var (
 	// ErrStreamNotFound is returned when a requested stream does not exist.
 	ErrStreamNotFound = errors.New("eventuous: stream not found")
+	// ErrStreamExists is returned when a command expects a new stream, but the
+	// stream already exists.
+	ErrStreamExists = errors.New("eventuous: stream already exists")
 	// ErrOptimisticConcurrency is returned when an append fails due to a
 	// version mismatch.
 	ErrOptimisticConcurrency = errors.New("eventuous: wrong expected version")
-	// ErrAggregateNotFound is returned when an aggregate cannot be loaded.
-	ErrAggregateNotFound = errors.New("eventuous: aggregate not found")
 	// ErrHandlerNotFound is returned when no handler is registered for a command.
 	ErrHandlerNotFound = errors.New("eventuous: command handler not found")
 )
