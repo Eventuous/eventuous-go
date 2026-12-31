@@ -5,6 +5,7 @@ package command_test
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -18,9 +19,9 @@ import (
 
 // handleBookRoom registers a BookRoom handler with the given options on a new
 // service, handles cmd and returns the stream the service writes to.
-type handleBookRoom func(t *testing.T, s *memstore.Store, svcOpts []command.ServiceOption, opts []command.HandlerOption[testdomain.BookRoom], cmd testdomain.BookRoom) eventuous.StreamName
+type handleBookRoom func(t *testing.T, s *memstore.Store, svcOpts []command.ServiceOption, opts []command.HandlerOption[testdomain.BookRoom], cmd testdomain.BookRoom) (eventuous.StreamName, error)
 
-func handleFunctional(t *testing.T, s *memstore.Store, svcOpts []command.ServiceOption, opts []command.HandlerOption[testdomain.BookRoom], cmd testdomain.BookRoom) eventuous.StreamName {
+func handleFunctional(t *testing.T, s *memstore.Store, svcOpts []command.ServiceOption, opts []command.HandlerOption[testdomain.BookRoom], cmd testdomain.BookRoom) (eventuous.StreamName, error) {
 	t.Helper()
 	svc := command.New[testdomain.BookingState](s, s, testdomain.NewTypeMap(), testdomain.BookingFold, testdomain.BookingState{}, svcOpts...)
 	command.On(svc, command.Handler[testdomain.BookRoom, testdomain.BookingState]{
@@ -30,13 +31,11 @@ func handleFunctional(t *testing.T, s *memstore.Store, svcOpts []command.Service
 			return []any{testdomain.RoomBooked{BookingID: cmd.BookingID, RoomID: cmd.RoomID, Price: cmd.Price}}, nil
 		},
 	}, opts...)
-	if _, err := svc.Handle(context.Background(), cmd); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-	return testdomain.BookingStream(cmd.BookingID)
+	_, err := svc.Handle(context.Background(), cmd)
+	return testdomain.BookingStream(cmd.BookingID), err
 }
 
-func handleAggregate(t *testing.T, s *memstore.Store, svcOpts []command.ServiceOption, opts []command.HandlerOption[testdomain.BookRoom], cmd testdomain.BookRoom) eventuous.StreamName {
+func handleAggregate(t *testing.T, s *memstore.Store, svcOpts []command.ServiceOption, opts []command.HandlerOption[testdomain.BookRoom], cmd testdomain.BookRoom) (eventuous.StreamName, error) {
 	t.Helper()
 	svc := command.NewAggregateService[testdomain.BookingState](s, s, testdomain.NewTypeMap(), testdomain.BookingFold, testdomain.BookingState{}, svcOpts...)
 	command.OnAggregate(svc, command.AggregateHandler[testdomain.BookRoom, testdomain.BookingState]{
@@ -47,10 +46,8 @@ func handleAggregate(t *testing.T, s *memstore.Store, svcOpts []command.ServiceO
 			return nil
 		},
 	}, opts...)
-	if _, err := svc.Handle(context.Background(), cmd); err != nil {
-		t.Fatalf("Handle: %v", err)
-	}
-	return aggStreamName(cmd.BookingID)
+	_, err := svc.Handle(context.Background(), cmd)
+	return aggStreamName(cmd.BookingID), err
 }
 
 func TestServices_Amendments(t *testing.T) {
@@ -126,7 +123,10 @@ func TestServices_Amendments(t *testing.T) {
 				s := memstore.New()
 				cmd := testdomain.BookRoom{BookingID: "booking-1", RoomID: "room-1", Price: 100}
 
-				stream := svc.handle(t, s, tt.svcOpts, tt.opts, cmd)
+				stream, err := svc.handle(t, s, tt.svcOpts, tt.opts, cmd)
+				if err != nil {
+					t.Fatalf("Handle: %v", err)
+				}
 
 				events, err := s.ReadEvents(context.Background(), stream, 0, 10)
 				if err != nil {
@@ -140,5 +140,36 @@ func TestServices_Amendments(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestServices_RejectNonMetadataAmendment(t *testing.T) {
+	services := []struct {
+		name   string
+		handle handleBookRoom
+	}{
+		{"functional", handleFunctional},
+		{"aggregate", handleAggregate},
+	}
+	redirect := command.WithAmendAppend(func(p store.ProposedAppend, cmd testdomain.BookRoom) store.ProposedAppend {
+		p.Stream = testdomain.BookingStream("elsewhere")
+		return p
+	})
+
+	for _, svc := range services {
+		t.Run(svc.name, func(t *testing.T) {
+			s := memstore.New()
+			cmd := testdomain.BookRoom{BookingID: "booking-1", RoomID: "room-1", Price: 100}
+
+			stream, err := svc.handle(t, s, nil, []command.HandlerOption[testdomain.BookRoom]{redirect}, cmd)
+			if !errors.Is(err, store.ErrInvalidAmendment) {
+				t.Fatalf("err = %v, want ErrInvalidAmendment", err)
+			}
+			for _, st := range []eventuous.StreamName{stream, testdomain.BookingStream("elsewhere")} {
+				if exists, _ := s.StreamExists(context.Background(), st); exists {
+					t.Errorf("stream %s was written", st)
+				}
+			}
+		})
 	}
 }

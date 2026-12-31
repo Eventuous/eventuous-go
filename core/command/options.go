@@ -37,14 +37,15 @@ type handlerOptions[C any] struct {
 }
 
 // WithAmendAppend adds an amendment applied to the whole append produced by
-// the command, before any event amendment. It can change the stream, the
-// expected version or the events.
+// the command, before any event amendment. Like store.AmendAppend, it may
+// change only the events' metadata.
 func WithAmendAppend[C any](fn func(store.ProposedAppend, C) store.ProposedAppend) HandlerOption[C] {
 	return func(o *handlerOptions[C]) { o.amendAppend = append(o.amendAppend, fn) }
 }
 
 // WithAmendEvent adds an amendment applied to each event produced by the
-// command, typically to add metadata taken from the command.
+// command, typically to add metadata taken from the command. Like
+// store.AmendEvent, it may change only the event's metadata.
 func WithAmendEvent[C any](fn func(store.NewStreamEvent, C) store.NewStreamEvent) HandlerOption[C] {
 	return func(o *handlerOptions[C]) { o.amendEvent = append(o.amendEvent, fn) }
 }

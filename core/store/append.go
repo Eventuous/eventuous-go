@@ -5,6 +5,9 @@ package store
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"reflect"
 
 	"github.com/google/uuid"
 
@@ -24,11 +27,19 @@ type ProposedAppend struct {
 	Events   []ProposedEvent
 }
 
-// AmendEvent adds information, such as metadata, to an event before it is stored.
+// ErrInvalidAmendment is returned by Append when an amendment changes anything
+// other than event metadata.
+var ErrInvalidAmendment = errors.New("store: amendment may only change event metadata")
+
+// AmendEvent adds information, such as metadata, to an event before it is
+// stored. It may change only the event's metadata, not its ID or payload.
 type AmendEvent func(NewStreamEvent) NewStreamEvent
 
-// AmendAppend changes a proposed append (stream, expected version or events)
-// before it is stored.
+// AmendAppend adds information to the events of a proposed append before they
+// are stored. It sees the whole append, but may change only the events'
+// metadata: the stream, the expected version, the number and order of events
+// and their payloads must stay as proposed, so that callers' results and
+// version bookkeeping match what was stored.
 type AmendAppend func(ProposedAppend) ProposedAppend
 
 // AppendOption configures Append and StoreAggregate.
@@ -65,9 +76,11 @@ func WithAmendEvent(fn AmendEvent) AppendOption {
 }
 
 // Append appends events to a stream, applying the amendments from opts.
-// Each event starts with a non-nil copy of the WithMetadata metadata, so
-// amendments can set keys on it directly. Events whose metadata is still empty
-// after the amendments are stored with nil metadata.
+// Each event amendment gets non-nil metadata, starting from a copy of the
+// WithMetadata metadata, so amendments can set keys on it directly. Events
+// whose metadata is still empty after the amendments are stored with nil
+// metadata. Returns ErrInvalidAmendment if an amendment changes anything other
+// than metadata.
 func Append(
 	ctx context.Context,
 	writer EventWriter,
@@ -94,14 +107,30 @@ func Append(
 		proposed.Events[i] = ProposedEvent{Payload: e, Metadata: md}
 	}
 	for _, amend := range o.amendAppend {
-		proposed = amend(proposed)
+		amended := amend(proposed)
+		if err := checkAppendAmendment(proposed, amended, events); err != nil {
+			return AppendResult{}, err
+		}
+		for i := range amended.Events {
+			if amended.Events[i].Metadata == nil {
+				amended.Events[i].Metadata = eventuous.Metadata{}
+			}
+		}
+		proposed = amended
 	}
 
 	streamEvents := make([]NewStreamEvent, len(proposed.Events))
 	for i, e := range proposed.Events {
 		evt := NewStreamEvent{ID: uuid.New(), Payload: e.Payload, Metadata: e.Metadata}
 		for _, amend := range o.amendEvent {
-			evt = amend(evt)
+			if evt.Metadata == nil {
+				evt.Metadata = eventuous.Metadata{}
+			}
+			amended := amend(evt)
+			if amended.ID != evt.ID || !reflect.DeepEqual(amended.Payload, evt.Payload) {
+				return AppendResult{}, fmt.Errorf("%w: event %d ID or payload changed", ErrInvalidAmendment, i)
+			}
+			evt = amended
 		}
 		if len(evt.Metadata) == 0 {
 			evt.Metadata = nil
@@ -110,4 +139,22 @@ func Append(
 	}
 
 	return writer.AppendEvents(ctx, proposed.Stream, proposed.Expected, streamEvents)
+}
+
+// checkAppendAmendment verifies that an append amendment changed only metadata.
+func checkAppendAmendment(before, after ProposedAppend, payloads []any) error {
+	switch {
+	case after.Stream != before.Stream:
+		return fmt.Errorf("%w: stream changed from %s to %s", ErrInvalidAmendment, before.Stream, after.Stream)
+	case after.Expected != before.Expected:
+		return fmt.Errorf("%w: expected version changed", ErrInvalidAmendment)
+	case len(after.Events) != len(payloads):
+		return fmt.Errorf("%w: %d events proposed, %d returned", ErrInvalidAmendment, len(payloads), len(after.Events))
+	}
+	for i, e := range after.Events {
+		if !reflect.DeepEqual(e.Payload, payloads[i]) {
+			return fmt.Errorf("%w: event %d payload changed", ErrInvalidAmendment, i)
+		}
+	}
+	return nil
 }

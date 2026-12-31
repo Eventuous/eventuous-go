@@ -79,7 +79,8 @@ const (
 	MetaCausationID   = "eventuous.causation-id"
 	MetaMessageID     = "eventuous.message-id"
 	// MetaTraceID and MetaSpanID carry the trace context of the operation that
-	// produced the event. The key strings match .NET Eventuous.
+	// produced the event. The key strings match .NET Eventuous, which has no
+	// parent span key since Eventuous/eventuous#393, so neither does Go.
 	MetaTraceID = "$traceId"
 	MetaSpanID  = "$spanId"
 )
