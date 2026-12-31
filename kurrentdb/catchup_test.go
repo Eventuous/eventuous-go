@@ -440,3 +440,36 @@ func TestCatchUp_CheckpointStoreError_Stops(t *testing.T) {
 		t.Fatal("Start did not return after the checkpoint store failed")
 	}
 }
+
+// TestCatchUp_TimerCheckpointError_Stops checks that on a quiet stream, where only the
+// interval timer writes the checkpoint, a failing store still stops the subscription.
+func TestCatchUp_TimerCheckpointError_Stops(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	stream := eventuous.NewStreamName("CatchUpTimerStoreFail", uuid.New().String())
+	appendTestEvents(t, s, stream, 3)
+
+	storeErr := errors.New("checkpoint store down")
+	sub := kdb.NewCatchUp(client, c, "test-timer-store-fail-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(newCollectingHandler(3)),
+		kdb.WithCheckpointStore(failingCheckpointStore{err: storeErr}),
+		kdb.WithCheckpointCommit(100, 50*time.Millisecond),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, storeErr) || !strings.Contains(err.Error(), "store checkpoint") {
+			t.Fatalf("Start returned %v, want a store checkpoint error", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start kept running after the timer's checkpoint write failed")
+	}
+}

@@ -35,6 +35,19 @@ type CheckpointCommitter struct {
 	advanced    chan struct{} // closed and replaced whenever the frontier moves
 	timerCtx    context.Context
 	cancelTimer context.CancelFunc
+	onError     func(error)
+}
+
+// CommitterOption configures a CheckpointCommitter.
+type CommitterOption func(*CheckpointCommitter)
+
+// OnCommitError sets a function called when a checkpoint write started by the interval
+// timer fails, since no caller receives that error. Writes cancelled by Close are not
+// reported. The timer keeps retrying on its next tick.
+func OnCommitError(f func(error)) CommitterOption {
+	return func(c *CheckpointCommitter) {
+		c.onError = f
+	}
 }
 
 // timerWriteTimeout bounds a checkpoint write started by the interval timer, which holds
@@ -56,6 +69,7 @@ func NewCheckpointCommitter(
 	subscriptionID string,
 	batchSize int,
 	interval time.Duration,
+	opts ...CommitterOption,
 ) *CheckpointCommitter {
 	c := &CheckpointCommitter{
 		store:          store,
@@ -68,6 +82,9 @@ func NewCheckpointCommitter(
 		advanced:       make(chan struct{}),
 	}
 	c.timerCtx, c.cancelTimer = context.WithCancel(context.Background())
+	for _, o := range opts {
+		o(c)
+	}
 
 	if interval > 0 {
 		// Under the lock, as the timer callback reads c.timer.
@@ -203,17 +220,29 @@ func (c *CheckpointCommitter) WaitForCapacity(ctx context.Context) error {
 // to store, so positions acknowledged later are still stored within the interval.
 // The write is bounded, and Close cancels it.
 func (c *CheckpointCommitter) flushOnTimer() {
+	if err := c.timerWrite(); err != nil && c.onError != nil {
+		c.onError(err)
+	}
+}
+
+// timerWrite stores the frontier for flushOnTimer and re-arms the timer. It returns the
+// write's error, unless Close cancelled the write.
+func (c *CheckpointCommitter) timerWrite() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// The callback can be waiting for the lock while Close runs: no new write once Close
 	// has started.
 	if c.closed || c.timerCtx.Err() != nil {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(c.timerCtx, timerWriteTimeout)
 	defer cancel()
-	_ = c.storeUncommittedLocked(ctx)
+	err := c.storeUncommittedLocked(ctx)
 	c.timer.Reset(c.interval)
+	if c.timerCtx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
 // Flush forces an immediate commit of the highest contiguous position.

@@ -97,15 +97,19 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 	ack, nack := s.settlement(stop)
 	var committer *subscription.CheckpointCommitter
 	if s.config.checkpointStore != nil {
+		storeFailed := func(err error) {
+			stop(fmt.Errorf("kurrentdb: catch-up subscription %q: store checkpoint: %w", s.id, err))
+		}
 		committer = subscription.NewCheckpointCommitter(
 			s.config.checkpointStore, s.id, s.config.commitBatchSize, s.config.commitInterval,
+			subscription.OnCommitError(storeFailed),
 		)
 		ack = func(ctx context.Context, msg *subscription.ConsumeContext) error {
 			err := committer.Commit(ctx, s.checkpointPosition(msg), msg.Sequence)
 			if err != nil {
 				// Stop with the store as the cause before the nack blames the handler;
 				// the first cause wins.
-				stop(fmt.Errorf("kurrentdb: catch-up subscription %q: store checkpoint: %w", s.id, err))
+				storeFailed(err)
 			}
 			return err
 		}

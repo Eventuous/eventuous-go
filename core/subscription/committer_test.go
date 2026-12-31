@@ -331,46 +331,51 @@ func TestCommitter_WaitForCapacity(t *testing.T) {
 	}
 }
 
-// stuckStore blocks every write until its context ends, and counts writes.
+// syncWriteKey marks the context of a write the test starts through Commit.
+type syncWriteKey struct{}
+
+// stuckStore blocks every write until its context ends, counts writes, and signals timer
+// writes separately from writes the test started.
 type stuckStore struct {
 	*memCheckpointStore
-	writes  atomic.Int32
-	writing chan struct{}
+	writes       atomic.Int32
+	timerWriting chan struct{}
 }
 
 func (s *stuckStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
 	s.writes.Add(1)
-	select {
-	case s.writing <- struct{}{}:
-	default:
+	if ctx.Value(syncWriteKey{}) == nil {
+		select {
+		case s.timerWriting <- struct{}{}:
+		default:
+		}
 	}
 	<-ctx.Done()
 	return ctx.Err()
 }
 
 // TestCommitter_CloseCancelsTimerWrite verifies that Close is not held by a stuck write
-// the interval timer started.
+// the interval timer started, and that the cancelled write is not reported as an error.
 func TestCommitter_CloseCancelsTimerWrite(t *testing.T) {
-	store := &stuckStore{memCheckpointStore: newMemCheckpointStore(), writing: make(chan struct{}, 1)}
-	committer := subscription.NewCheckpointCommitter(store, "sub-stuck", 1000, 20*time.Millisecond)
+	store := &stuckStore{memCheckpointStore: newMemCheckpointStore(), timerWriting: make(chan struct{}, 1)}
+	var reported atomic.Int32
+	committer := subscription.NewCheckpointCommitter(store, "sub-stuck", 1000, 20*time.Millisecond,
+		subscription.OnCommitError(func(error) { reported.Add(1) }),
+	)
 
 	// If the interval has already passed, Commit writes at once; bound that write so the
 	// position stays pending for the timer either way.
-	commitCtx, cancelCommit := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	commitCtx, cancelCommit := context.WithTimeout(context.WithValue(context.Background(), syncWriteKey{}, true), 10*time.Millisecond)
 	defer cancelCommit()
 	_ = committer.Commit(commitCtx, 7, 1)
-	select {
-	case <-store.writing: // that synchronous write, if there was one
-	default:
-	}
 
 	select {
-	case <-store.writing:
+	case <-store.timerWriting:
 	case <-time.After(time.Second):
 		t.Fatal("timer did not start a write")
 	}
 
-	closeCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	closeCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), syncWriteKey{}, true), 100*time.Millisecond)
 	defer cancel()
 	closed := make(chan error, 1)
 	go func() { closed <- committer.Close(closeCtx) }()
@@ -382,6 +387,44 @@ func TestCommitter_CloseCancelsTimerWrite(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close was held by the stuck timer write")
 	}
+	if n := reported.Load(); n != 0 {
+		t.Errorf("%d errors reported for writes Close cancelled", n)
+	}
+}
+
+// TestCommitter_ReportsTimerWriteError verifies that a failed timer write reaches
+// OnCommitError, as no caller receives it.
+func TestCommitter_ReportsTimerWriteError(t *testing.T) {
+	storeErr := errors.New("store unavailable")
+	store := &failingStore{memCheckpointStore: newMemCheckpointStore(), err: storeErr}
+	reported := make(chan error, 10)
+	committer := subscription.NewCheckpointCommitter(store, "sub-report", 1000, 10*time.Millisecond,
+		subscription.OnCommitError(func(err error) { reported <- err }),
+	)
+	defer func() { _ = committer.Close(context.Background()) }()
+
+	// Before the interval passes, so the write is left to the timer.
+	if err := committer.Commit(context.Background(), 7, 1); err != nil && !errors.Is(err, storeErr) {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-reported:
+		if !errors.Is(err, storeErr) {
+			t.Fatalf("reported %v, want %v", err, storeErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timer write error was not reported")
+	}
+}
+
+// failingStore rejects every write.
+type failingStore struct {
+	*memCheckpointStore
+	err error
+}
+
+func (s *failingStore) StoreCheckpoint(context.Context, subscription.Checkpoint) error {
+	return s.err
 }
 
 // gatedStore blocks its first write until that write's context ends, and counts writes

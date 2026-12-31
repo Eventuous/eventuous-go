@@ -109,7 +109,9 @@ Blocking in `Commit` would run inside an acknowledgement, and a goroutine comple
 order could then wait on a gap it holds itself.
 
 A failed checkpoint write stops the run with a `store checkpoint` cause before the nack, so `Start`
-does not report it as a handler error.
+does not report it as a handler error. A write started by the interval timer has no caller to
+return to, so the committer reports it through `OnCommitError` (except writes `Close` cancelled),
+and catch-up stops the run the same way. On a quiet stream that is the only write.
 
 Committer fixes needed for this: the interval timer kept running only while there was something to
 store, and a timer flush racing `Close` could re-arm it. The timer now re-arms after every tick
