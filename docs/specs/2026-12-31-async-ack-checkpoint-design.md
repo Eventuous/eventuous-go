@@ -102,15 +102,19 @@ Shutdown, whatever ended the loop: cancel the run context, `pipe.Wait()`, then `
 with a context that is not cancelled with the run but times out after 10 s, which flushes the last
 gap-free position without letting a stuck store hold `Start` forever.
 
-The committer back-pressures like the .NET commit channel: while `batchSize*1000` (at least 1000)
-positions wait behind a gap, `Commit` blocks for anything but the position that fills the gap, and
-returns when its context ends. One stuck early event therefore stops the workers (and, through
-their queues, the receive loop) instead of letting the pending set grow without limit.
+The committer bounds the positions waiting behind a gap at `batchSize*1000` (at least 1000), like
+the .NET commit channel. `Commit` never blocks; the receive loop calls `WaitForCapacity` before
+sending each event, so one stuck early event stops the loop instead of growing the pending set.
+Blocking in `Commit` would run inside an acknowledgement, and a goroutine completing events out of
+order could then wait on a gap it holds itself.
+
+A failed checkpoint write stops the run with a `store checkpoint` cause before the nack, so `Start`
+does not report it as a handler error.
 
 Committer fixes needed for this: the interval timer kept running only while there was something to
 store, and a timer flush racing `Close` could re-arm it. The timer now re-arms after every tick
 until `Close`. A timer write holds the committer's lock, so it is bounded (10 s) and `Close` cancels
-it before taking the lock.
+it before taking the lock; a timer callback that runs once `Close` has started writes nothing.
 
 ## Persistent subscription
 

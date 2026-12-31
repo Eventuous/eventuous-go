@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -390,5 +391,52 @@ func TestCatchUp_HandlerError_Stops(t *testing.T) {
 	cp, _ := cpStore.GetCheckpoint(context.Background(), "test-fail-sub")
 	if cp.Position != nil && *cp.Position >= 3 {
 		t.Fatalf("checkpoint = %d, want before the failed event at 3", *cp.Position)
+	}
+}
+
+// failingCheckpointStore loads no checkpoint and rejects every write.
+type failingCheckpointStore struct{ err error }
+
+func (f failingCheckpointStore) GetCheckpoint(_ context.Context, id string) (subscription.Checkpoint, error) {
+	return subscription.Checkpoint{ID: id}, nil
+}
+
+func (f failingCheckpointStore) StoreCheckpoint(context.Context, subscription.Checkpoint) error {
+	return f.err
+}
+
+// TestCatchUp_CheckpointStoreError_Stops checks that a failing checkpoint store stops the
+// subscription with a checkpoint error, not a handler error.
+func TestCatchUp_CheckpointStoreError_Stops(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	stream := eventuous.NewStreamName("CatchUpStoreFail", uuid.New().String())
+	appendTestEvents(t, s, stream, 3)
+
+	storeErr := errors.New("checkpoint store down")
+	sub := kdb.NewCatchUp(client, c, "test-store-fail-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(newCollectingHandler(3)),
+		kdb.WithCheckpointStore(failingCheckpointStore{err: storeErr}),
+		kdb.WithCheckpointCommit(1, 0),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, storeErr) {
+			t.Fatalf("Start returned %v, want %v", err, storeErr)
+		}
+		if !strings.Contains(err.Error(), "store checkpoint") || strings.Contains(err.Error(), "handler error") {
+			t.Fatalf("Start returned %q, want a checkpoint error", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return after the checkpoint store failed")
 	}
 }

@@ -286,66 +286,60 @@ func TestCommitter_BatchCountsEveryEvent(t *testing.T) {
 	}
 }
 
-// TestCommitter_BlocksBehindLargeGap verifies that Commit back-pressures once too many
-// positions wait behind a gap, lets the gap-filling position through, and gives up when
-// its context ends.
-func TestCommitter_BlocksBehindLargeGap(t *testing.T) {
+// TestCommitter_WaitForCapacity verifies that WaitForCapacity blocks once too many
+// positions wait behind a gap, gives up when its context ends, and returns once the gap
+// is filled, while Commit itself never blocks.
+func TestCommitter_WaitForCapacity(t *testing.T) {
 	store := newMemCheckpointStore()
 	committer := subscription.NewCheckpointCommitter(store, "sub-window", 1, 0)
 	ctx := context.Background()
 
-	// Sequence 1 is missing: 1000 positions fill the window.
-	for seq := uint64(2); seq <= 1001; seq++ {
+	// Sequence 1 is missing: 1000 positions fill the window, and more are still taken.
+	for seq := uint64(2); seq <= 1002; seq++ {
 		if err := committer.Commit(ctx, seq, seq); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	blocked := make(chan error, 1)
-	go func() { blocked <- committer.Commit(ctx, 1002, 1002) }()
+	waited := make(chan error, 1)
+	go func() { waited <- committer.WaitForCapacity(ctx) }()
 	select {
-	case err := <-blocked:
-		t.Fatalf("Commit returned %v with a full window", err)
+	case err := <-waited:
+		t.Fatalf("WaitForCapacity returned %v with a full window", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 
 	cancelled, cancel := context.WithCancel(ctx)
-	cancelledErr := make(chan error, 1)
-	go func() { cancelledErr <- committer.Commit(cancelled, 1003, 1003) }()
 	cancel()
-	select {
-	case err := <-cancelledErr:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Commit with a cancelled context returned %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("Commit did not return when its context was cancelled")
+	if err := committer.WaitForCapacity(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForCapacity with a cancelled context returned %v", err)
 	}
 
-	// The gap-filling position is never blocked, and it frees the window.
 	if err := committer.Commit(ctx, 1, 1); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case err := <-blocked:
+	case err := <-waited:
 		if err != nil {
 			t.Fatal(err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("Commit stayed blocked after the gap was filled")
+		t.Fatal("WaitForCapacity stayed blocked after the gap was filled")
 	}
 	if pos := store.getPosition("sub-window"); pos == nil || *pos != 1002 {
 		t.Fatalf("checkpoint = %v, want 1002", pos)
 	}
 }
 
-// stuckStore blocks every write until its context ends.
+// stuckStore blocks every write until its context ends, and counts writes.
 type stuckStore struct {
 	*memCheckpointStore
+	writes  atomic.Int32
 	writing chan struct{}
 }
 
 func (s *stuckStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
+	s.writes.Add(1)
 	select {
 	case s.writing <- struct{}{}:
 	default:
@@ -359,9 +353,17 @@ func (s *stuckStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpo
 func TestCommitter_CloseCancelsTimerWrite(t *testing.T) {
 	store := &stuckStore{memCheckpointStore: newMemCheckpointStore(), writing: make(chan struct{}, 1)}
 	committer := subscription.NewCheckpointCommitter(store, "sub-stuck", 1000, 20*time.Millisecond)
-	if err := committer.Commit(context.Background(), 7, 1); err != nil {
-		t.Fatal(err)
+
+	// If the interval has already passed, Commit writes at once; bound that write so the
+	// position stays pending for the timer either way.
+	commitCtx, cancelCommit := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancelCommit()
+	_ = committer.Commit(commitCtx, 7, 1)
+	select {
+	case <-store.writing: // that synchronous write, if there was one
+	default:
 	}
+
 	select {
 	case <-store.writing:
 	case <-time.After(time.Second):
@@ -379,5 +381,57 @@ func TestCommitter_CloseCancelsTimerWrite(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("Close was held by the stuck timer write")
+	}
+}
+
+// gatedStore blocks its first write until that write's context ends, and counts writes
+// that start with their context already done.
+type gatedStore struct {
+	*memCheckpointStore
+	first      atomic.Bool
+	lateWrites atomic.Int32
+}
+
+func (s *gatedStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
+	if ctx.Err() != nil {
+		s.lateWrites.Add(1)
+		return ctx.Err()
+	}
+	if s.first.CompareAndSwap(false, true) {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.memCheckpointStore.StoreCheckpoint(ctx, cp)
+}
+
+// TestCommitter_NoTimerWriteAfterClose verifies that a timer callback that was waiting
+// for the lock when Close started does not start a write.
+func TestCommitter_NoTimerWriteAfterClose(t *testing.T) {
+	store := &gatedStore{memCheckpointStore: newMemCheckpointStore()}
+	committer := subscription.NewCheckpointCommitter(store, "sub-closed", 1, 5*time.Millisecond)
+
+	// Commit's write holds the lock until commitCtx ends.
+	commitCtx, releaseCommit := context.WithCancel(context.Background())
+	committed := make(chan struct{})
+	go func() {
+		_ = committer.Commit(commitCtx, 7, 1)
+		close(committed)
+	}()
+	time.Sleep(20 * time.Millisecond) // the timer fires and waits for the lock
+
+	closed := make(chan error, 1)
+	go func() { closed <- committer.Close(context.Background()) }()
+	time.Sleep(20 * time.Millisecond) // Close has cancelled timer writes and waits for the lock
+
+	releaseCommit()
+	<-committed
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := store.lateWrites.Load(); n != 0 {
+		t.Fatalf("%d timer writes started after Close began", n)
+	}
+	if pos := store.getPosition("sub-closed"); pos == nil || *pos != 7 {
+		t.Fatalf("checkpoint = %v, want 7 from Close's flush", pos)
 	}
 }

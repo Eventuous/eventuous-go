@@ -101,7 +101,13 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 			s.config.checkpointStore, s.id, s.config.commitBatchSize, s.config.commitInterval,
 		)
 		ack = func(ctx context.Context, msg *subscription.ConsumeContext) error {
-			return committer.Commit(ctx, s.checkpointPosition(msg), msg.Sequence)
+			err := committer.Commit(ctx, s.checkpointPosition(msg), msg.Sequence)
+			if err != nil {
+				// Stop with the store as the cause before the nack blames the handler;
+				// the first cause wins.
+				stop(fmt.Errorf("kurrentdb: catch-up subscription %q: store checkpoint: %w", s.id, err))
+			}
+			return err
 		}
 	}
 
@@ -210,6 +216,12 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 			SubscriptionID: s.id,
 		}
 
+		// Back-pressure: don't take more events while too many wait behind a gap.
+		if committer != nil {
+			if err := committer.WaitForCapacity(runCtx); err != nil {
+				continue // the run is stopping; the next Recv returns
+			}
+		}
 		pipe.Send(runCtx, consumeCtx, ack, nack)
 	}
 }

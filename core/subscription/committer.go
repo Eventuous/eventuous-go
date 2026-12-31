@@ -31,7 +31,7 @@ type CheckpointCommitter struct {
 	timer             *time.Timer
 	closed            bool
 
-	maxPending  int           // out-of-order positions held before Commit blocks
+	maxPending  int           // out-of-order positions held before WaitForCapacity blocks
 	advanced    chan struct{} // closed and replaced whenever the frontier moves
 	timerCtx    context.Context
 	cancelTimer context.CancelFunc
@@ -42,15 +42,15 @@ type CheckpointCommitter struct {
 const timerWriteTimeout = 10 * time.Second
 
 // maxPendingPerBatch sets how many out-of-order positions a committer holds per event of
-// its batch size before Commit blocks, as in .NET Eventuous; at least 1000 are held.
+// its batch size before WaitForCapacity blocks, as in .NET Eventuous; at least 1000.
 const maxPendingPerBatch = 1000
 
 // NewCheckpointCommitter creates a committer.
 // batchSize: commit after this many events (0 = no batch limit).
 // interval: commit at least this often (0 = no time limit).
 //
-// While batchSize*1000 (at least 1000) positions wait behind a gap, Commit blocks for
-// any position but the one that fills the gap, which back-pressures the handlers.
+// While batchSize*1000 (at least 1000) positions wait behind a gap, WaitForCapacity
+// blocks; the subscription calls it before taking the next event.
 func NewCheckpointCommitter(
 	store CheckpointStore,
 	subscriptionID string,
@@ -88,24 +88,9 @@ func NewCheckpointCommitter(
 //   - After sequence 2: commit position of seq 2
 //   - After sequence 4: DON'T commit (seq 3 is missing, gap detected)
 //   - When sequence 3 arrives: commit position of seq 4 (all gaps filled)
-//
-// Commit blocks while too many positions wait behind a gap, unless sequence is the next
-// one after the frontier; it returns ctx's error if ctx ends first.
 func (c *CheckpointCommitter) Commit(ctx context.Context, position uint64, sequence uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	for len(c.pending) >= c.maxPending && sequence != c.frontierLocked()+1 {
-		advanced := c.advanced
-		c.mu.Unlock()
-		select {
-		case <-advanced:
-			c.mu.Lock()
-		case <-ctx.Done():
-			c.mu.Lock()
-			return ctx.Err()
-		}
-	}
 
 	// Record this sequence → position in pending.
 	c.pending[sequence] = position
@@ -192,12 +177,26 @@ func (c *CheckpointCommitter) storeUncommittedLocked(ctx context.Context) error 
 	return nil
 }
 
-// frontierLocked returns the highest sequence with no gap before it. Must be called with mu held.
-func (c *CheckpointCommitter) frontierLocked() uint64 {
-	if c.hasUncommittedPos {
-		return c.uncommittedSeq
+// WaitForCapacity blocks while too many positions wait behind a gap, and returns ctx's
+// error if ctx ends first. A subscription calls it before taking the next event, so one
+// stuck event back-pressures the receive loop instead of growing the pending set.
+//
+// It is never called from an acknowledgement: a goroutine completing events out of order
+// could then wait on the gap it holds itself.
+func (c *CheckpointCommitter) WaitForCapacity(ctx context.Context) error {
+	c.mu.Lock()
+	for len(c.pending) >= c.maxPending {
+		advanced := c.advanced
+		c.mu.Unlock()
+		select {
+		case <-advanced:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		c.mu.Lock()
 	}
-	return c.lastCommittedSeq
+	c.mu.Unlock()
+	return nil
 }
 
 // flushOnTimer stores the frontier and re-arms the timer, also when there was nothing
@@ -206,12 +205,15 @@ func (c *CheckpointCommitter) frontierLocked() uint64 {
 func (c *CheckpointCommitter) flushOnTimer() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// The callback can be waiting for the lock while Close runs: no new write once Close
+	// has started.
+	if c.closed || c.timerCtx.Err() != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(c.timerCtx, timerWriteTimeout)
 	defer cancel()
 	_ = c.storeUncommittedLocked(ctx)
-	if !c.closed {
-		c.timer.Reset(c.interval)
-	}
+	c.timer.Reset(c.interval)
 }
 
 // Flush forces an immediate commit of the highest contiguous position.

@@ -763,3 +763,47 @@ func TestPipe_WorkersOutliveHandlerContext(t *testing.T) {
 		t.Errorf("acks = %d, nacks = %v, want both acknowledged", acks.ackCount(), errs)
 	}
 }
+
+// TestPipe_SingleGoroutineCompletesPastWindow verifies that one goroutine can complete
+// more deferred events than the committer's window, in reverse order, without blocking
+// itself on the gap it holds.
+func TestPipe_SingleGoroutineCompletesPastWindow(t *testing.T) {
+	const total = 1500 // window is 1000 with batch size 1
+
+	var held []func(error)
+	h := subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		held = append(held, msg.Defer(ctx))
+		return nil
+	})
+
+	store := newMemCheckpointStore()
+	committer := subscription.NewCheckpointCommitter(store, "sub-reverse", 1, 0)
+	ack := func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		return committer.Commit(ctx, msg.Position, msg.Sequence)
+	}
+
+	pipe := subscription.NewPipe(h)
+	for seq := uint64(1); seq <= total; seq++ {
+		msg := makeMsg("test-1")
+		msg.Sequence = seq
+		msg.Position = seq
+		pipe.Send(context.Background(), msg, ack, nil)
+	}
+
+	finished := make(chan struct{})
+	go func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			held[i](nil)
+		}
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("completing events in reverse blocked")
+	}
+	pipe.Wait()
+	if pos := store.getPosition("sub-reverse"); pos == nil || *pos != total {
+		t.Fatalf("checkpoint = %v, want %d", pos, total)
+	}
+}
