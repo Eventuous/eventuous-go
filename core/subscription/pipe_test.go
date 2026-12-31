@@ -279,8 +279,8 @@ func TestPipe_StoppingDropsMessages(t *testing.T) {
 // TestPipe_HandlerDefers verifies that a handler can finish a message after returning.
 func TestPipe_HandlerDefers(t *testing.T) {
 	finish := make(chan func(error), 1)
-	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
-		finish <- msg.Defer()
+	h := subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		finish <- msg.Defer(ctx)
 		return nil
 	})
 
@@ -303,7 +303,7 @@ func TestPipe_HandlerDefers(t *testing.T) {
 
 // TestDefer_WithoutPipe verifies that Defer is harmless when the handler is called directly.
 func TestDefer_WithoutPipe(t *testing.T) {
-	makeMsg("test-1").Defer()(errors.New("ignored"))
+	makeMsg("test-1").Defer(context.Background())(errors.New("ignored"))
 }
 
 // TestPipe_CommitsGapFreePosition wires a pipe to a CheckpointCommitter and completes
@@ -381,9 +381,7 @@ func TestPipe_PartitionWaitsForDownstream(t *testing.T) {
 		order   []uint64
 	)
 	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
-		if cur := active.Add(1); cur > maxSeen.Load() {
-			maxSeen.Store(cur)
-		}
+		recordPeak(&maxSeen, active.Add(1))
 		time.Sleep(2 * time.Millisecond)
 		mu.Lock()
 		order = append(order, msg.Sequence)
@@ -508,11 +506,9 @@ func TestPipe_PartitionWaitsForNestedDeferredWork(t *testing.T) {
 		mu      sync.Mutex
 		order   []uint64
 	)
-	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
-		if cur := active.Add(1); cur > maxSeen.Load() {
-			maxSeen.Store(cur)
-		}
-		done := msg.Defer()
+	h := subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		recordPeak(&maxSeen, active.Add(1))
+		done := msg.Defer(ctx)
 		go func() {
 			time.Sleep(3 * time.Millisecond)
 			mu.Lock()
@@ -560,8 +556,8 @@ func TestPipe_PartitionWaitsForNestedDeferredWork(t *testing.T) {
 func TestPipe_PartitionFailsBeforeDeferredWork(t *testing.T) {
 	wantErr := errors.New("boom")
 	release := make(chan struct{})
-	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
-		done := msg.Defer()
+	h := subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		done := msg.Defer(ctx)
 		go func() {
 			<-release
 			done(nil)
@@ -590,5 +586,78 @@ func TestPipe_PartitionFailsBeforeDeferredWork(t *testing.T) {
 	pipe.Wait()
 	if n := acks.ackCount(); n != 0 {
 		t.Errorf("acks = %d, want 0", n)
+	}
+}
+
+// recordPeak raises peak to cur if it is higher.
+func recordPeak(peak *atomic.Int32, cur int32) {
+	for {
+		prev := peak.Load()
+		if cur <= prev || peak.CompareAndSwap(prev, cur) {
+			return
+		}
+	}
+}
+
+// TestPipe_NestedPartitionKeepsOuterScope verifies that work a middleware defers after
+// handing the message to a nested partition still holds the outer partition.
+func TestPipe_NestedPartitionKeepsOuterScope(t *testing.T) {
+	const total = 6
+
+	var (
+		active  atomic.Int32
+		maxSeen atomic.Int32
+		mu      sync.Mutex
+		order   []uint64
+	)
+
+	// Defers its own part only after the inner partition has taken the message.
+	lateDefer := func(next subscription.EventHandler) subscription.EventHandler {
+		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+			if err := next.HandleEvent(ctx, msg); err != nil {
+				return err
+			}
+			recordPeak(&maxSeen, active.Add(1))
+			done := msg.Defer(ctx)
+			go func() {
+				time.Sleep(3 * time.Millisecond)
+				mu.Lock()
+				order = append(order, msg.Sequence)
+				mu.Unlock()
+				active.Add(-1)
+				done(nil)
+			}()
+			return nil
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	chain := subscription.Chain(noopHandler(),
+		subscription.WithPartitioning(1, nil),
+		lateDefer,
+		subscription.WithPartitioning(1, nil),
+	)
+	pipe := subscription.NewPipe(chain)
+	acks := newSettlements()
+	for i := 1; i <= total; i++ {
+		msg := makeMsg("same-key")
+		msg.Sequence = uint64(i)
+		pipe.Send(ctx, msg, acks.ack, acks.nack)
+	}
+	acks.waitAcked(t, total)
+	cancel()
+	pipe.Wait()
+
+	if got := maxSeen.Load(); got != 1 {
+		t.Errorf("same-key events in progress at once = %d, want 1", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, seq := range order {
+		if seq != uint64(i+1) {
+			t.Fatalf("completion order = %v, want receive order", order)
+		}
 	}
 }

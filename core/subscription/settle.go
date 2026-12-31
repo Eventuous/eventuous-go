@@ -40,7 +40,7 @@ func NewPipe(handler EventHandler) *Pipe {
 func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack NackFunc) {
 	p.pending.Add(1)
 	msg.settlement = &settlement{ctx: ctx, ack: ack, nack: nack, release: p.pending.Done}
-	done := msg.Defer()
+	done := msg.Defer(ctx)
 	done(p.handler.HandleEvent(ctx, msg))
 }
 
@@ -51,18 +51,18 @@ func (p *Pipe) Wait() {
 }
 
 // Defer tells the pipe that msg is still being handled after HandleEvent returns.
-// Call it before HandleEvent returns, then call the returned function exactly once with
-// the outcome; the message is settled when every deferred part, and HandleEvent itself,
-// are done. Later calls are ignored.
+// Call it before HandleEvent returns, with the context HandleEvent received, then call
+// the returned function exactly once with the outcome; the message is settled when every
+// deferred part, and HandleEvent itself, are done. Later calls are ignored.
 //
 // Without a Pipe (a handler called directly) Defer returns a function that does nothing.
-func (m *ConsumeContext) Defer() func(err error) {
+func (m *ConsumeContext) Defer(ctx context.Context) func(err error) {
 	s := m.settlement
 	if s == nil {
 		return func(error) {}
 	}
 	s.workers.Add(1)
-	sc := m.scope
+	sc, _ := ctx.Value(scopeKey{}).(*handlingScope)
 	if sc != nil {
 		sc.pending.Add(1)
 	}
@@ -83,16 +83,19 @@ type handlingScope struct {
 	pending sync.WaitGroup
 }
 
+// scopeKey carries the handlingScope of a handler call in its context.
+type scopeKey struct{}
+
 // handleInScope runs next for msg and waits until every part deferred under it is done,
 // including parts that asynchronous workers after it defer later.
 //
-// The scope is not restored afterwards: workers that msg was handed to read it when they
-// defer, and the code that handed msg here no longer reads it. A nested worker sets its
-// own scope before running its next handler, after the channel hand-off.
+// The scope travels in the context given to next, so each handler call sees the scope it
+// was called in, and nothing shared is mutated: a middleware that defers after a nested
+// partition took the message still joins this scope, and the nested partition's worker
+// waits for its own scope before its deferred part ends.
 func handleInScope(ctx context.Context, next EventHandler, msg *ConsumeContext) error {
 	sc := &handlingScope{}
-	msg.scope = sc
-	err := next.HandleEvent(ctx, msg)
+	err := next.HandleEvent(context.WithValue(ctx, scopeKey{}, sc), msg)
 	if err != nil && msg.settlement != nil {
 		// Settle the failure now rather than after the deferred parts finish.
 		msg.settlement.failed(msg, err)

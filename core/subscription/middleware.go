@@ -100,7 +100,7 @@ func WithPartitioning(count int, keyFunc func(*ConsumeContext) string) Middlewar
 		}
 
 		return HandlerFunc(func(ctx context.Context, msg *ConsumeContext) error {
-			if msg.unordered {
+			if unordered, _ := ctx.Value(unorderedKey{}).(bool); unordered {
 				return ErrUnorderedPartitioning
 			}
 			return partitions[hashKey(keyFunc(msg), count)].send(ctx, msg)
@@ -110,6 +110,10 @@ func WithPartitioning(count int, keyFunc func(*ConsumeContext) string) Middlewar
 
 // asyncBufferPerWorker is how many events can wait for each worker goroutine.
 const asyncBufferPerWorker = 10
+
+// unorderedKey marks, in the context of a handler call, that the event was handed off by
+// a worker that does not keep receive order.
+type unorderedKey struct{}
 
 // asyncWork is an event queued for an asyncWorker.
 type asyncWork struct {
@@ -147,7 +151,7 @@ func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
 	w.start.Do(func() { w.run(ctx) })
 
 	// Before queueing, as a worker can be done with the message before the send returns.
-	done := msg.Defer()
+	done := msg.Defer(ctx)
 
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -179,11 +183,14 @@ func (w *asyncWorker) run(ctx context.Context) {
 					work.done(err)
 					continue
 				}
-				work.msg.unordered = work.msg.unordered || w.unordered
+				ctx := work.ctx
+				if w.unordered {
+					ctx = context.WithValue(ctx, unorderedKey{}, true)
+				}
 				if w.serial {
-					work.done(handleInScope(work.ctx, w.next, work.msg))
+					work.done(handleInScope(ctx, w.next, work.msg))
 				} else {
-					work.done(w.next.HandleEvent(work.ctx, work.msg))
+					work.done(w.next.HandleEvent(ctx, work.msg))
 				}
 			}
 		}()

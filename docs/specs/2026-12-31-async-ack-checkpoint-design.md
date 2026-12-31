@@ -28,7 +28,7 @@ pipe.Wait()                    // on shutdown: waits until every sent message is
 can close over its own message handle (the persistent subscription's resolved event).
 
 Handling a message can span several *workers*. `Pipe.Send` is the first: it runs the chain
-synchronously. Anything that wants to finish the message later calls `msg.Defer()` before
+synchronously. Anything that wants to finish the message later calls `msg.Defer(ctx)` before
 returning; that registers another worker and returns a `func(error)` to call exactly once with the
 outcome. Asynchronous middleware uses it, and so can a handler.
 
@@ -57,7 +57,7 @@ bounded channel and N goroutines.
 - `WithPartitioning`: `count` workers with N = 1 and buffer 10 each; FNV-1a of the key picks one.
   One producer (the receive loop) and one consumer per partition keep per-key order.
 
-`HandleEvent` calls `msg.Defer()`, queues the message and returns `nil`. When the buffer is full it
+`HandleEvent` calls `msg.Defer(ctx)`, queues the message and returns `nil`. When the buffer is full it
 blocks, which is the back-pressure on the receive loop. Workers start on first use and stop when
 the context of that first call is cancelled; the chain is built per `Start`, so that is the run
 context. On cancellation the queue is closed under a lock that producers hold while sending, and
@@ -69,15 +69,16 @@ tracing belong after it in `Chain` (inside). Middleware placed after it runs on 
 
 Composing them:
 
-- `WithPartitioning` then more asynchronous middleware: a partition worker runs the next handler in
-  a *scope* that collects the parts deferred under it, and waits for them before taking its next
-  message. Same-key messages never run at the same time, however many hand-offs follow. The scope
-  stays on the message after the hand-off (it is not restored), so later workers' `Defer` calls join
-  it; each worker that sets a scope does so after the channel hand-off, which keeps it race-free.
-  A handler error is settled before the wait. `Defer` must be called before `HandleEvent` returns.
+- `WithPartitioning` then more asynchronous middleware: a partition worker runs the next handler
+  with a *scope* in its context, which collects the parts deferred under it, and waits for them
+  before taking its next message. Same-key messages never run at the same time, however many
+  hand-offs or nested partitions follow. The scope travels in the `context.Context` of each handler
+  call rather than on the shared message, so every call sees the scope it was called in and nothing
+  shared is mutated. That is why `Defer` takes the handler's context. A handler error is settled
+  before the wait. `Defer` must be called before `HandleEvent` returns.
 - `WithConcurrency(n > 1)` then `WithPartitioning`: the concurrency workers have already lost receive
   order, and the partition cannot restore it. Such messages fail with `ErrUnorderedPartitioning`
-  rather than being silently reordered. `WithConcurrency(1)` keeps order and is allowed.
+  rather than being silently reordered. The concurrency worker marks this in the context it passes on. `WithConcurrency(1)` keeps order and is allowed.
 
 ## Checkpoints (catch-up)
 

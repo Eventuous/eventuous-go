@@ -90,7 +90,7 @@ Dependencies flow: `kurrentdb → core`, `otel → core`. Core depends on nothin
 
 `subscription.EventHandler` interface with `HandlerFunc` adaptor. Middleware chain pattern (like `net/http`): `WithConcurrency`, `WithPartitioning`, `WithLogging`. `CheckpointCommitter` handles batched commits with gap detection.
 
-Subscriptions send messages through `subscription.Pipe`, which settles each one once (ack or nack) when it is fully handled. `WithConcurrency` and `WithPartitioning` hand off to workers via `msg.Defer()` and return, so place logging/tracing after them in `Chain`. The catch-up subscription acks into a `CheckpointCommitter` and flushes it on shutdown. Design: `docs/specs/2026-12-31-async-ack-checkpoint-design.md`.
+Subscriptions send messages through `subscription.Pipe`, which settles each one once (ack or nack) when it is fully handled. `WithConcurrency` and `WithPartitioning` hand off to workers via `msg.Defer(ctx)` and return, so place logging/tracing after them in `Chain`. The catch-up subscription acks into a `CheckpointCommitter` and flushes it on shutdown. Design: `docs/specs/2026-12-31-async-ack-checkpoint-design.md`.
 
 ### Serialization
 

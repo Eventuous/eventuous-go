@@ -28,7 +28,7 @@ func newDeferringHandler(bufSize int) *deferringHandler {
 }
 
 func (h *deferringHandler) HandleEvent(ctx context.Context, msg *subscription.ConsumeContext) error {
-	done := msg.Defer()
+	done := msg.Defer(ctx)
 	// Ignored if the test completed the event first.
 	go func() {
 		<-ctx.Done()
