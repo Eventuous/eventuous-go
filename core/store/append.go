@@ -33,13 +33,16 @@ var ErrInvalidAmendment = errors.New("store: amendment may only change event met
 
 // AmendEvent adds information, such as metadata, to an event before it is
 // stored. It may change only the event's metadata, not its ID or payload.
+// Payloads are not copied: a payload held by pointer, map or slice must not be
+// mutated in place, which Append cannot detect.
 type AmendEvent func(NewStreamEvent) NewStreamEvent
 
 // AmendAppend adds information to the events of a proposed append before they
 // are stored. It sees the whole append, but may change only the events'
 // metadata: the stream, the expected version, the number and order of events
 // and their payloads must stay as proposed, so that callers' results and
-// version bookkeeping match what was stored.
+// version bookkeeping match what was stored. As with AmendEvent, payloads are
+// not copied and must not be mutated in place.
 type AmendAppend func(ProposedAppend) ProposedAppend
 
 // AppendOption configures Append and StoreAggregate.
