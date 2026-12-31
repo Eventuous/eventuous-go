@@ -27,12 +27,14 @@ go get github.com/eventuous/eventuous-go/kurrentdb
 The snippets below are compiled as example tests in
 [`core/command/example_test.go`](core/command/example_test.go) and
 [`kurrentdb/example_test.go`](kurrentdb/example_test.go), so they stay in step with the API.
+`core/command/readme_test.go` fails if a snippet here no longer matches those examples.
 
 ### Imports
 
 ```go
 import (
     "context"
+    "errors"
     "fmt"
 
     "github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
@@ -87,14 +89,20 @@ type BookRoom struct {
 
 ```go
 types := codec.NewTypeMap()
-codec.Register[RoomBooked](types, "RoomBooked")
-codec.Register[BookingCancelled](types, "BookingCancelled")
+if err := errors.Join(
+    codec.Register[RoomBooked](types, "RoomBooked"),
+    codec.Register[BookingCancelled](types, "BookingCancelled"),
+); err != nil {
+    panic(err)
+}
 jsonCodec := codec.NewJSON(types)
 ```
 
 ### Create a command service
 
 ```go
+ctx := context.Background()
+
 // Connect to KurrentDB
 settings, err := kurrentdb.ParseConnectionString("kurrentdb://localhost:2113?tls=false")
 if err != nil {

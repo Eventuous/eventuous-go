@@ -2,12 +2,15 @@
 // Licensed under the Apache License, Version 2.0.
 
 // The examples in this file mirror the README quick start. When you change
-// one, change the other so the README keeps compiling.
+// one, change the other so the README keeps compiling; readme_test.go fails if
+// a README snippet no longer appears verbatim here or in
+// kurrentdb/example_test.go.
 
 package command_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	eventuous "github.com/eventuous/eventuous-go/core"
@@ -56,8 +59,12 @@ type BookRoom struct {
 
 func newTypes() *codec.TypeMap {
 	types := codec.NewTypeMap()
-	codec.Register[RoomBooked](types, "RoomBooked")
-	codec.Register[BookingCancelled](types, "BookingCancelled")
+	if err := errors.Join(
+		codec.Register[RoomBooked](types, "RoomBooked"),
+		codec.Register[BookingCancelled](types, "BookingCancelled"),
+	); err != nil {
+		panic(err)
+	}
 	return types
 }
 
@@ -84,9 +91,9 @@ func Example_functionalService() {
 		panic(err)
 	}
 	for _, change := range result.Changes {
-		fmt.Println("Recorded", change.EventType)
+		fmt.Println("Recorded", change.EventType) // Recorded RoomBooked
 	}
-	fmt.Printf("%+v\n", result.State)
+	fmt.Printf("%+v\n", result.State) // {ID:123 RoomID:room-42 Active:true}
 	// Output:
 	// Recorded RoomBooked
 	// {ID:123 RoomID:room-42 Active:true}

@@ -2,13 +2,17 @@
 // Licensed under the Apache License, Version 2.0.
 
 // The example in this file mirrors the KurrentDB parts of the README quick
-// start. When you change one, change the other so the README keeps compiling.
-// It has no Output comment, so `go test` compiles it but does not run it.
+// start. When you change one, change the other so the README keeps compiling;
+// core/command/readme_test.go fails if a README snippet no longer appears
+// verbatim here or in core/command/example_test.go.
+// It has no Output comment, so `go test` compiles it but does not run it: it
+// needs a live KurrentDB server.
 
 package kurrentdb_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
@@ -24,25 +28,44 @@ type RoomBooked struct {
 	RoomID    string `json:"roomId"`
 }
 
+type BookingCancelled struct {
+	BookingID string `json:"bookingId"`
+	Reason    string `json:"reason"`
+}
+
 type BookingState struct {
 	ID     string
 	RoomID string
+	Active bool
 }
 
 func bookingFold(state BookingState, event any) BookingState {
-	if e, ok := event.(RoomBooked); ok {
-		return BookingState{ID: e.BookingID, RoomID: e.RoomID}
+	switch e := event.(type) {
+	case RoomBooked:
+		return BookingState{ID: e.BookingID, RoomID: e.RoomID, Active: true}
+	case BookingCancelled:
+		state.Active = false
+		return state
+	default:
+		return state
 	}
-	return state
 }
 
 func Example_quickStart() {
-	ctx := context.Background()
+	// README: Register event types
+
 	types := codec.NewTypeMap()
-	codec.Register[RoomBooked](types, "RoomBooked")
+	if err := errors.Join(
+		codec.Register[RoomBooked](types, "RoomBooked"),
+		codec.Register[BookingCancelled](types, "BookingCancelled"),
+	); err != nil {
+		panic(err)
+	}
 	jsonCodec := codec.NewJSON(types)
 
 	// README: Create a command service
+
+	ctx := context.Background()
 
 	// Connect to KurrentDB
 	settings, err := kurrentdb.ParseConnectionString("kurrentdb://localhost:2113?tls=false")
