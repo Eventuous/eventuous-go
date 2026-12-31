@@ -38,11 +38,23 @@ func TestRetryThenPark(t *testing.T) {
 }
 
 func TestPersistent_MessageTimeoutOutOfRange(t *testing.T) {
-	sub := kdb.NewPersistent(nil, nil, "group",
-		kdb.PersistentWithHandler(subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error { return nil })),
-		kdb.PersistentWithMessageTimeout(50*24*time.Hour),
-	)
-	if err := sub.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "message timeout") {
-		t.Fatalf("expected a message timeout error, got %v", err)
+	tests := []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"above int32 milliseconds", 50 * 24 * time.Hour},
+		{"negative", -time.Second},
+		{"negative below a millisecond", -time.Nanosecond},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sub := kdb.NewPersistent(nil, nil, "group",
+				kdb.PersistentWithHandler(subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error { return nil })),
+				kdb.PersistentWithMessageTimeout(tt.timeout),
+			)
+			if err := sub.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "message timeout") {
+				t.Fatalf("expected a message timeout error, got %v", err)
+			}
+		})
 	}
 }
