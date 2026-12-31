@@ -24,7 +24,29 @@ go get github.com/eventuous/eventuous-go/core
 go get github.com/eventuous/eventuous-go/kurrentdb
 ```
 
-### Define events and state
+The snippets below are compiled as example tests in
+[`core/command/example_test.go`](core/command/example_test.go) and
+[`kurrentdb/example_test.go`](kurrentdb/example_test.go), so they stay in step with the API.
+
+### Imports
+
+```go
+import (
+    "context"
+    "fmt"
+
+    "github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
+
+    eventuous "github.com/eventuous/eventuous-go/core"
+    "github.com/eventuous/eventuous-go/core/aggregate"
+    "github.com/eventuous/eventuous-go/core/codec"
+    "github.com/eventuous/eventuous-go/core/command"
+    "github.com/eventuous/eventuous-go/core/subscription"
+    kdb "github.com/eventuous/eventuous-go/kurrentdb"
+)
+```
+
+### Define events, state and commands
 
 ```go
 type RoomBooked struct {
@@ -54,6 +76,11 @@ func bookingFold(state BookingState, event any) BookingState {
         return state
     }
 }
+
+type BookRoom struct {
+    BookingID string
+    RoomID    string
+}
 ```
 
 ### Register event types
@@ -69,12 +96,18 @@ jsonCodec := codec.NewJSON(types)
 
 ```go
 // Connect to KurrentDB
-settings, _ := kurrentdb.ParseConnectionString("kurrentdb://localhost:2113?tls=false")
-client, _ := kurrentdb.NewClient(settings)
-store := kdb.NewStore(client, jsonCodec)
+settings, err := kurrentdb.ParseConnectionString("kurrentdb://localhost:2113?tls=false")
+if err != nil {
+    panic(err)
+}
+client, err := kurrentdb.NewClient(settings)
+if err != nil {
+    panic(err)
+}
+eventStore := kdb.NewStore(client, jsonCodec)
 
 // Functional command service — state in, events out
-svc := command.New[BookingState](store, store, bookingFold, BookingState{})
+svc := command.New[BookingState](eventStore, eventStore, types, bookingFold, BookingState{})
 
 command.On(svc, command.Handler[BookRoom, BookingState]{
     Expected: eventuous.IsNew,
@@ -86,7 +119,17 @@ command.On(svc, command.Handler[BookRoom, BookingState]{
 
 // Handle a command
 result, err := svc.Handle(ctx, BookRoom{BookingID: "123", RoomID: "room-42"})
+if err != nil {
+    panic(err)
+}
+for _, change := range result.Changes {
+    fmt.Println("Recorded", change.EventType) // Recorded RoomBooked
+}
+fmt.Printf("%+v\n", result.State) // {ID:123 RoomID:room-42 Active:true}
 ```
+
+`Result` carries the new `State`, the `Changes` (each event with its registered type name),
+the `StreamVersion` and the `GlobalPosition` of the append.
 
 ### Subscribe to events
 
@@ -100,7 +143,9 @@ sub := kdb.NewCatchUp(client, jsonCodec, "MyProjection",
 )
 
 // Blocks until context is cancelled
-sub.Start(ctx)
+if err := sub.Start(ctx); err != nil {
+    panic(err)
+}
 ```
 
 ### Aggregate style (optional)
@@ -108,21 +153,21 @@ sub.Start(ctx)
 For teams that prefer the DDD aggregate pattern:
 
 ```go
-func BookRoom(agg *aggregate.Aggregate[BookingState], roomID string) error {
+func bookRoom(agg *aggregate.Aggregate[BookingState], bookingID, roomID string) error {
     if err := agg.EnsureNew(); err != nil {
         return err
     }
-    agg.Apply(RoomBooked{RoomID: roomID})
+    agg.Apply(RoomBooked{BookingID: bookingID, RoomID: roomID})
     return nil
 }
 
-svc := command.NewAggregateService[BookingState](store, store, bookingFold, BookingState{})
+svc := command.NewAggregateService[BookingState](eventStore, eventStore, types, bookingFold, BookingState{})
 
-command.OnAggregate(svc, command.AggregateHandler[BookRoomCmd, BookingState]{
+command.OnAggregate(svc, command.AggregateHandler[BookRoom, BookingState]{
     Expected: eventuous.IsNew,
-    ID:       func(cmd BookRoomCmd) string { return cmd.BookingID },
-    Act: func(ctx context.Context, agg *aggregate.Aggregate[BookingState], cmd BookRoomCmd) error {
-        return BookRoom(agg, cmd.RoomID)
+    ID:       func(cmd BookRoom) string { return cmd.BookingID },
+    Act: func(ctx context.Context, agg *aggregate.Aggregate[BookingState], cmd BookRoom) error {
+        return bookRoom(agg, cmd.BookingID, cmd.RoomID)
     },
 })
 ```
