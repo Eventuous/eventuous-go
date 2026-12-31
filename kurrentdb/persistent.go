@@ -35,9 +35,12 @@ type Persistent struct {
 
 // NewPersistent creates a new persistent subscription.
 func NewPersistent(client *kurrentdb.Client, codec codec.Codec, id string, opts ...PersistentOption) *Persistent {
-	cfg := persistentConfig{}
+	cfg := defaultPersistentConfig()
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if cfg.failureStrategy == nil {
+		cfg.failureStrategy = RetryThenPark(int(cfg.maxRetryCount))
 	}
 	return &Persistent{
 		client: client,
@@ -94,26 +97,28 @@ func (s *Persistent) Start(ctx context.Context) error {
 		}
 
 		resolved := event.EventAppeared.Event
+		retryCount := event.EventAppeared.RetryCount
 		recorded := resolved.OriginalEvent()
 
 		// Skip system events (event types starting with $).
 		if strings.HasPrefix(recorded.EventType, "$") {
-			if err := sub.Ack(resolved); err != nil {
-				s.logger.Debug("failed to ack system event",
-					"eventType", recorded.EventType,
-					"error", err,
-				)
-			}
+			s.ack(sub, resolved)
 			continue
 		}
 
 		// Decode the event payload.
 		payload, decodeErr := s.codec.Decode(recorded.Data, recorded.EventType)
 		if decodeErr != nil {
+			if !errors.Is(decodeErr, codec.ErrTypeNotRegistered) {
+				// The event can't be decoded: it fails the same way as a handler error.
+				if err := s.fail(sub, resolved, retryCount, fmt.Errorf("decode: %w", decodeErr)); err != nil {
+					return err
+				}
+				continue
+			}
 			// Unknown type: set payload to nil, don't skip the event.
-			s.logger.Debug("failed to decode event, setting payload to nil",
+			s.logger.Debug("event type is not registered, setting payload to nil",
 				"eventType", recorded.EventType,
-				"error", decodeErr,
 			)
 			payload = nil
 		}
@@ -122,10 +127,10 @@ func (s *Persistent) Start(ctx context.Context) error {
 		var meta eventuous.Metadata
 		if len(recorded.UserMetadata) > 0 {
 			if err := json.Unmarshal(recorded.UserMetadata, &meta); err != nil {
-				s.logger.Debug("failed to unmarshal metadata",
-					"eventType", recorded.EventType,
-					"error", err,
-				)
+				if err := s.fail(sub, resolved, retryCount, fmt.Errorf("decode metadata: %w", err)); err != nil {
+					return err
+				}
+				continue
 			}
 		}
 
@@ -159,29 +164,71 @@ func (s *Persistent) Start(ctx context.Context) error {
 			SubscriptionID: s.id,
 		}
 
-		if err := handler.HandleEvent(ctx, consumeCtx); err != nil {
-			// Handler failed: nack with retry.
-			s.logger.Debug("handler error, nacking event",
-				"eventType", recorded.EventType,
-				"position", position,
-				"error", err,
-			)
-			if nackErr := sub.Nack(err.Error(), kurrentdb.NackActionRetry, resolved); nackErr != nil {
-				s.logger.Debug("failed to nack event",
-					"eventType", recorded.EventType,
-					"error", nackErr,
-				)
-			}
-		} else {
-			// Handler succeeded: ack the event.
-			if ackErr := sub.Ack(resolved); ackErr != nil {
-				s.logger.Debug("failed to ack event",
-					"eventType", recorded.EventType,
-					"error", ackErr,
-				)
-			}
+		handleErr := handler.HandleEvent(ctx, consumeCtx)
+
+		// The subscription is stopping: don't ack or nack, the server delivers
+		// the event again.
+		if ctx.Err() != nil {
+			return nil
 		}
+
+		if handleErr != nil {
+			if err := s.fail(sub, resolved, retryCount, handleErr); err != nil {
+				return err
+			}
+			continue
+		}
+		s.ack(sub, resolved)
 	}
+}
+
+// ack acknowledges an event, logging a failure.
+func (s *Persistent) ack(sub *kurrentdb.PersistentSubscription, resolved *kurrentdb.ResolvedEvent) {
+	if err := sub.Ack(resolved); err != nil {
+		recorded := resolved.OriginalEvent()
+		s.logger.Error("failed to ack event",
+			"eventType", recorded.EventType,
+			"stream", recorded.StreamID,
+			"position", recorded.EventNumber,
+			"error", err,
+		)
+	}
+}
+
+// fail applies the failure strategy to an event that failed to process. It
+// returns an error when the strategy stops the subscription.
+func (s *Persistent) fail(sub *kurrentdb.PersistentSubscription, resolved *kurrentdb.ResolvedEvent, retryCount int, cause error) error {
+	recorded := resolved.OriginalEvent()
+	action := s.config.failureStrategy(cause, retryCount)
+
+	level := slog.LevelWarn
+	if action != FailureRetry {
+		level = slog.LevelError
+	}
+	s.logger.Log(context.Background(), level, "failed to process event",
+		"eventType", recorded.EventType,
+		"stream", recorded.StreamID,
+		"position", recorded.EventNumber,
+		"retryCount", retryCount,
+		"action", action.String(),
+		"error", cause,
+	)
+
+	if action == FailureStop {
+		return fmt.Errorf("kurrentdb: persistent subscription %q: stopped on event %s@%d: %w",
+			s.id, recorded.StreamID, recorded.EventNumber, cause)
+	}
+
+	if err := sub.Nack(cause.Error(), action.nackAction(), resolved); err != nil {
+		s.logger.Error("failed to nack event",
+			"eventType", recorded.EventType,
+			"stream", recorded.StreamID,
+			"position", recorded.EventNumber,
+			"action", action.String(),
+			"error", err,
+		)
+	}
+	return nil
 }
 
 // ensureSubscription creates the persistent subscription group if it does not already exist.
@@ -189,7 +236,8 @@ func (s *Persistent) ensureSubscription(ctx context.Context) error {
 	if s.config.stream != nil {
 		err := s.client.CreatePersistentSubscription(ctx, string(*s.config.stream), s.id,
 			kurrentdb.PersistentStreamSubscriptionOptions{
-				StartFrom: kurrentdb.Start{},
+				Settings:  s.groupSettings(),
+				StartFrom: s.config.startFrom,
 			})
 		if err != nil && !isAlreadyExists(err) {
 			return err
@@ -199,7 +247,8 @@ func (s *Persistent) ensureSubscription(ctx context.Context) error {
 
 	// $all subscription.
 	opts := kurrentdb.PersistentAllSubscriptionOptions{
-		StartFrom: kurrentdb.Start{},
+		Settings:  s.groupSettings(),
+		StartFrom: s.config.startFromAll,
 		Filter:    s.config.filter,
 	}
 	err := s.client.CreatePersistentSubscriptionToAll(ctx, s.id, opts)
@@ -207,6 +256,14 @@ func (s *Persistent) ensureSubscription(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// groupSettings returns the settings used to create the subscription group.
+func (s *Persistent) groupSettings() *kurrentdb.PersistentSubscriptionSettings {
+	settings := kurrentdb.SubscriptionSettingsDefault()
+	settings.MaxRetryCount = s.config.maxRetryCount
+	settings.MessageTimeout = int32(s.config.messageTimeout.Milliseconds())
+	return &settings
 }
 
 // connect subscribes to the persistent subscription group.
