@@ -4,9 +4,13 @@
 package kurrentdb_test
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/eventuous/eventuous-go/core/subscription"
 	kdb "github.com/eventuous/eventuous-go/kurrentdb"
 )
 
@@ -30,5 +34,15 @@ func TestRetryThenPark(t *testing.T) {
 				t.Errorf("RetryThenPark(%d)(err, %d) = %s, want %s", tt.maxRetryCount, tt.retryCount, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestPersistent_MessageTimeoutOutOfRange(t *testing.T) {
+	sub := kdb.NewPersistent(nil, nil, "group",
+		kdb.PersistentWithHandler(subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error { return nil })),
+		kdb.PersistentWithMessageTimeout(50*24*time.Hour),
+	)
+	if err := sub.Start(context.Background()); err == nil || !strings.Contains(err.Error(), "message timeout") {
+		t.Fatalf("expected a message timeout error, got %v", err)
 	}
 }

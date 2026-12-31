@@ -20,6 +20,8 @@ import (
 	kdb "github.com/eventuous/eventuous-go/kurrentdb"
 )
 
+var errPoison = errors.New("simulated poison event")
+
 // failingHandler fails every event of the given stream and records each delivery.
 type failingHandler struct {
 	mu         sync.Mutex
@@ -33,7 +35,7 @@ func (h *failingHandler) HandleEvent(_ context.Context, msg *subscription.Consum
 	defer h.mu.Unlock()
 	if msg.Stream == h.failStream {
 		h.failed++
-		return errors.New("simulated poison event")
+		return errPoison
 	}
 	h.succeeded = append(h.succeeded, msg)
 	return nil
@@ -130,6 +132,36 @@ func TestPersistent_FailureStrategy(t *testing.T) {
 		}
 	})
 
+	t.Run("default uses the retry limit of an existing group", func(t *testing.T) {
+		stream := eventuous.NewStreamName("PersistExistingGroup", uuid.New().String())
+		appendTestEvents(t, s, stream, 1)
+		group := "group-" + uuid.New().String()
+
+		settings := kurrentdb.SubscriptionSettingsDefault()
+		settings.MaxRetryCount = 3
+		err := client.CreatePersistentSubscription(context.Background(), string(stream), group,
+			kurrentdb.PersistentStreamSubscriptionOptions{Settings: &settings, StartFrom: kurrentdb.Start{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler := &failingHandler{failStream: stream}
+
+		// The option applies only when the group is created, so the group's limit wins.
+		sub := kdb.NewPersistent(client, c, group,
+			kdb.PersistentFromStream(stream),
+			kdb.PersistentWithHandler(handler),
+			kdb.PersistentWithMaxRetryCount(1),
+		)
+		startPersistent(t, sub)
+
+		eventually(t, 30*time.Second, "event was not parked", func() bool {
+			return parkedCount(t, client, stream, group) == 1
+		})
+		if failed, _ := handler.counts(); failed != 4 {
+			t.Errorf("expected 4 deliveries before parking, got %d", failed)
+		}
+	})
+
 	t.Run("skip drops the event without parking it", func(t *testing.T) {
 		stream := eventuous.NewStreamName("PersistSkip", uuid.New().String())
 		appendTestEvents(t, s, stream, 2)
@@ -143,7 +175,7 @@ func TestPersistent_FailureStrategy(t *testing.T) {
 			defer mu.Unlock()
 			deliveries = append(deliveries, msg.Position)
 			if msg.Position == 0 {
-				return errors.New("simulated poison event")
+				return errPoison
 			}
 			return nil
 		})
@@ -242,8 +274,8 @@ func TestPersistent_FailureStrategy(t *testing.T) {
 
 		select {
 		case err := <-errCh:
-			if err == nil {
-				t.Fatal("expected an error from Start")
+			if !errors.Is(err, errPoison) {
+				t.Fatalf("expected Start to return the handler error, got %v", err)
 			}
 		case <-time.After(15 * time.Second):
 			t.Fatal("Start did not stop")

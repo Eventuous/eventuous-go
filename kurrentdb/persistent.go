@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"sync/atomic"
 
@@ -39,9 +40,6 @@ func NewPersistent(client *kurrentdb.Client, codec codec.Codec, id string, opts 
 	for _, o := range opts {
 		o(&cfg)
 	}
-	if cfg.failureStrategy == nil {
-		cfg.failureStrategy = RetryThenPark(int(cfg.maxRetryCount))
-	}
 	return &Persistent{
 		client: client,
 		codec:  codec,
@@ -61,9 +59,18 @@ func (s *Persistent) Start(ctx context.Context) error {
 	// Build handler chain with middleware.
 	handler := subscription.Chain(s.config.handler, s.config.middleware...)
 
+	if ms := s.config.messageTimeout.Milliseconds(); ms < 0 || ms > math.MaxInt32 {
+		return fmt.Errorf("kurrentdb: persistent subscription %q: message timeout %s is out of range", s.id, s.config.messageTimeout)
+	}
+
 	// Try to create the persistent subscription (auto-create if not exists).
 	if err := s.ensureSubscription(ctx); err != nil {
 		return fmt.Errorf("kurrentdb: persistent subscription %q: create: %w", s.id, err)
+	}
+
+	strategy := s.config.failureStrategy
+	if strategy == nil {
+		strategy = s.defaultFailureStrategy(ctx)
 	}
 
 	// Connect to the persistent subscription.
@@ -111,7 +118,7 @@ func (s *Persistent) Start(ctx context.Context) error {
 		if decodeErr != nil {
 			if !errors.Is(decodeErr, codec.ErrTypeNotRegistered) {
 				// The event can't be decoded: it fails the same way as a handler error.
-				if err := s.fail(sub, resolved, retryCount, fmt.Errorf("decode: %w", decodeErr)); err != nil {
+				if err := s.fail(sub, strategy, resolved, retryCount, fmt.Errorf("decode: %w", decodeErr)); err != nil {
 					return err
 				}
 				continue
@@ -127,7 +134,7 @@ func (s *Persistent) Start(ctx context.Context) error {
 		var meta eventuous.Metadata
 		if len(recorded.UserMetadata) > 0 {
 			if err := json.Unmarshal(recorded.UserMetadata, &meta); err != nil {
-				if err := s.fail(sub, resolved, retryCount, fmt.Errorf("decode metadata: %w", err)); err != nil {
+				if err := s.fail(sub, strategy, resolved, retryCount, fmt.Errorf("decode metadata: %w", err)); err != nil {
 					return err
 				}
 				continue
@@ -173,7 +180,7 @@ func (s *Persistent) Start(ctx context.Context) error {
 		}
 
 		if handleErr != nil {
-			if err := s.fail(sub, resolved, retryCount, handleErr); err != nil {
+			if err := s.fail(sub, strategy, resolved, retryCount, handleErr); err != nil {
 				return err
 			}
 			continue
@@ -197,9 +204,9 @@ func (s *Persistent) ack(sub *kurrentdb.PersistentSubscription, resolved *kurren
 
 // fail applies the failure strategy to an event that failed to process. It
 // returns an error when the strategy stops the subscription.
-func (s *Persistent) fail(sub *kurrentdb.PersistentSubscription, resolved *kurrentdb.ResolvedEvent, retryCount int, cause error) error {
+func (s *Persistent) fail(sub *kurrentdb.PersistentSubscription, strategy FailureStrategy, resolved *kurrentdb.ResolvedEvent, retryCount int, cause error) error {
 	recorded := resolved.OriginalEvent()
-	action := s.config.failureStrategy(cause, retryCount)
+	action := strategy(cause, retryCount)
 
 	level := slog.LevelWarn
 	if action != FailureRetry {
@@ -256,6 +263,27 @@ func (s *Persistent) ensureSubscription(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// defaultFailureStrategy retries up to the max retry count of the group, which
+// may have been created with other settings, then parks. When the group
+// settings can't be read, it always retries and leaves parking to the server.
+func (s *Persistent) defaultFailureStrategy(ctx context.Context) FailureStrategy {
+	var info *kurrentdb.PersistentSubscriptionInfo
+	var err error
+	if s.config.stream != nil {
+		info, err = s.client.GetPersistentSubscriptionInfo(ctx, string(*s.config.stream), s.id, kurrentdb.GetPersistentSubscriptionOptions{})
+	} else {
+		info, err = s.client.GetPersistentSubscriptionInfoToAll(ctx, s.id, kurrentdb.GetPersistentSubscriptionOptions{})
+	}
+	if err != nil || info.Settings == nil {
+		s.logger.Warn("failed to read subscription group settings, leaving parking to the server",
+			"group", s.id,
+			"error", err,
+		)
+		return func(error, int) FailureAction { return FailureRetry }
+	}
+	return RetryThenPark(int(info.Settings.MaxRetryCount))
 }
 
 // groupSettings returns the settings used to create the subscription group.

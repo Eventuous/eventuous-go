@@ -162,8 +162,8 @@ func PersistentWithStartFromAll(pos kurrentdb.AllPosition) PersistentOption {
 }
 
 // PersistentWithMaxRetryCount sets how many times the server retries an event
-// before it parks it. Default: 10. The default failure strategy uses the same
-// limit. It applies to the group only when the group is created.
+// before it parks it. Default: 10. It applies only when the group is created;
+// the default failure strategy uses the limit of the existing group.
 func PersistentWithMaxRetryCount(count int32) PersistentOption {
 	return func(c *persistentConfig) {
 		c.maxRetryCount = count
@@ -181,7 +181,7 @@ func PersistentWithMessageTimeout(timeout time.Duration) PersistentOption {
 
 // PersistentWithFailureStrategy sets what happens to an event that the handler
 // fails to process or that cannot be decoded. Default: RetryThenPark with the
-// group's max retry count.
+// max retry count of the group as it exists on the server.
 func PersistentWithFailureStrategy(strategy FailureStrategy) PersistentOption {
 	return func(c *persistentConfig) {
 		c.failureStrategy = strategy
