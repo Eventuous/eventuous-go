@@ -45,6 +45,11 @@ So a message that passes through `WithPartitioning` and then `WithConcurrency` i
 after the last worker is done (.NET PR 672). Worker counting uses atomics; settle-once is a
 compare-and-swap.
 
+A worker that completes successfully after cancellation still acknowledges: the message was
+handled, and the checkpoint stays before any message that was dropped. `Send` does not call the
+handler once its context is cancelled. If the handler panics, `Send` drops the message, so
+`Pipe.Wait` (often deferred on the same goroutine) returns, and lets the panic go on.
+
 A `ConsumeContext` that never went through a `Pipe` (a handler called directly, as in unit tests)
 has no settlement: `Defer` returns a no-op.
 
@@ -58,11 +63,14 @@ bounded channel and N goroutines.
   One producer (the receive loop) and one consumer per partition keep per-key order.
 
 `HandleEvent` calls `msg.Defer(ctx)`, queues the message and returns `nil`. When the buffer is full it
-blocks, which is the back-pressure on the receive loop. Workers start on first use and stop when
-the context given to `Pipe.Send` (the run context) is cancelled, not the context of a single handler
-call, which a middleware may have narrowed. On cancellation the queue is closed under a lock that producers hold while sending, and
-workers drain it, ending every queued message with the context error without calling the handler.
-That is what lets `Pipe.Wait` return.
+blocks, which is the back-pressure on the receive loop. Workers and their queue belong to one
+subscription run: they start on the run's first message and stop when the context given to
+`Pipe.Send` (the run context) is cancelled, not the context of a single handler call, which a
+middleware may have narrowed or detached. A blocked sender and the workers watch the run context
+as well as the call's. On cancellation the queue is closed under a lock that producers hold while
+sending, and workers drain it, ending every queued message with the context error without calling
+the handler. That is what lets `Pipe.Wait` return. A handler chain built once can be started again:
+the next run gets new workers.
 
 Middleware placed before an asynchronous one sees `HandleEvent` return at hand-off, so logging and
 tracing belong after it in `Chain` (inside). Middleware placed after it runs on the worker.
@@ -85,8 +93,9 @@ Composing them:
 
 ## Checkpoints (catch-up)
 
-The catch-up subscription creates a `CheckpointCommitter` when it has a checkpoint store. Its ack
-commits `(position, sequence)`; the committer stores the highest position with no unacknowledged
+The catch-up subscription creates a `CheckpointCommitter` when it has a checkpoint store. Each
+event's ack commits the `(position, sequence)` the receive loop assigned it, captured before the
+handler runs, so a handler changing the message cannot move the checkpoint; the committer stores the highest position with no unacknowledged
 sequence before it. Sequences are assigned by the receive loop, starting at 1, to every message it
 sends to the pipe. A dropped or failed message is never acknowledged, so the checkpoint stays
 before it. The batch size counts every event the frontier passes, also when one ack fills a gap.
@@ -95,16 +104,18 @@ Batching defaults to the .NET ones (100 positions or 5 s), configurable with
 `WithCheckpointCommit(batchSize, interval)`.
 
 Failure keeps today's catch-up behaviour: the nack cancels the run with the handler error as its
-cause and `Start` returns it. The receive loop checks the run context before dispatching each event, because
+cause and `Start` returns it, also when the caller cancels after the failure stopped the run. The receive loop checks the run context before dispatching each event, because
 the client can still return buffered events after cancellation. (A configurable failure strategy is out of scope.)
 
 Shutdown, whatever ended the loop: cancel the run context, `pipe.Wait()`, then `committer.Close`
 with a context that is not cancelled with the run but times out after 10 s, which flushes the last
 gap-free position without letting a stuck store hold `Start` forever.
 
-The committer bounds the positions waiting behind a gap at `batchSize*1000` (at least 1000), like
-the .NET commit channel. `Commit` never blocks; the receive loop calls `WaitForCapacity` before
-sending each event, so one stuck early event stops the loop instead of growing the pending set.
+The committer bounds how far past its frontier (the highest sequence with none missing before it)
+an event may be dispatched at `batchSize*1000` (at least 1000), like the .NET commit channel. That
+counts events still being handled as well as those acknowledged out of order, so a handler that
+defers everything is bounded too. `Commit` never blocks; the receive loop calls
+`WaitForCapacity(ctx, sequence)` before sending each event, so one stuck early event stops the loop.
 Blocking in `Commit` would run inside an acknowledgement, and a goroutine completing events out of
 order could then wait on a gap it holds itself.
 
@@ -117,6 +128,9 @@ Committer fixes needed for this: the interval timer kept running only while ther
 store, and a timer flush racing `Close` could re-arm it. The timer now re-arms after every tick
 until `Close`. A timer write holds the committer's lock, so it is bounded (10 s) and `Close` cancels
 it before taking the lock; a timer callback that runs once `Close` has started writes nothing.
+`TimerContext(ctx)` derives timer writes from a context: catch-up passes the run context, so they
+see the same context values as other writes and stop with the run, rather than holding up
+acknowledgements until `Close`.
 
 ## Persistent subscription
 

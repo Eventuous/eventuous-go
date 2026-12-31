@@ -34,14 +34,32 @@ func NewPipe(handler EventHandler) *Pipe {
 // are full.
 //
 // The message is settled once: with ack when every worker that took it is done, or with
-// nack as soon as one of them fails. A message that is still being handled when ctx is
-// cancelled is neither acknowledged nor failed, so it is delivered again next time.
-// Either callback may be nil.
+// nack as soon as one of them fails. A message whose handling ends with the cancellation
+// of ctx is neither acknowledged nor failed, so it is delivered again next time; one that
+// a worker still completes successfully is acknowledged. Send does not call the handler
+// once ctx is cancelled. Either callback may be nil.
+//
+// If the handler panics, the message is dropped and the panic goes on.
 func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack NackFunc) {
 	p.pending.Add(1)
 	msg.settlement = &settlement{ctx: ctx, ack: ack, nack: nack, release: p.pending.Done}
 	done := msg.Defer(ctx)
-	done(p.handler.HandleEvent(ctx, msg))
+	if err := ctx.Err(); err != nil {
+		done(err)
+		return
+	}
+
+	returned := false
+	defer func() {
+		if !returned {
+			// Release Wait, which the panicking goroutine may be deferring, without settling.
+			msg.settlement.settled.Store(true)
+			done(nil)
+		}
+	}()
+	err := p.handler.HandleEvent(ctx, msg)
+	returned = true
+	done(err)
 }
 
 // Wait blocks until every message passed to Send is settled or dropped. Cancel the context

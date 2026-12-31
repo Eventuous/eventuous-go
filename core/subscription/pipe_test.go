@@ -807,3 +807,135 @@ func TestPipe_SingleGoroutineCompletesPastWindow(t *testing.T) {
 		t.Fatalf("checkpoint = %v, want %d", pos, total)
 	}
 }
+
+// TestPipe_HandlerPanicReleasesWait verifies that a panicking handler drops its message,
+// so Wait returns, and that the panic still reaches the caller of Send.
+func TestPipe_HandlerPanicReleasesWait(t *testing.T) {
+	s := newSettlements()
+	pipe := subscription.NewPipe(subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
+		panic("boom")
+	}))
+
+	func() {
+		defer func() {
+			if r := recover(); r != "boom" {
+				t.Fatalf("recovered %v, want the handler's panic", r)
+			}
+		}()
+		pipe.Send(context.Background(), &subscription.ConsumeContext{Sequence: 1}, s.ack, s.nack)
+	}()
+
+	waited := make(chan struct{})
+	go func() {
+		pipe.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(time.Second):
+		t.Fatal("Wait blocked after the handler panicked")
+	}
+	if s.ackCount() != 0 || len(s.nackErrors()) != 0 {
+		t.Fatalf("acked %v, nacked %v; want the message dropped", s.ackOrder(), s.nackErrors())
+	}
+}
+
+// TestPipe_SendAfterCancelSkipsHandler verifies that Send drops a message without calling
+// the handler once its context is cancelled.
+func TestPipe_SendAfterCancelSkipsHandler(t *testing.T) {
+	s := newSettlements()
+	var called atomic.Bool
+	pipe := subscription.NewPipe(subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
+		called.Store(true)
+		return nil
+	}))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pipe.Send(ctx, &subscription.ConsumeContext{Sequence: 1}, s.ack, s.nack)
+	pipe.Wait()
+
+	if called.Load() {
+		t.Fatal("handler called with a cancelled context")
+	}
+	if s.ackCount() != 0 || len(s.nackErrors()) != 0 {
+		t.Fatalf("acked %v, nacked %v; want the message dropped", s.ackOrder(), s.nackErrors())
+	}
+}
+
+// TestPipe_HandlerChainRestarts verifies that a handler chain built once with
+// asynchronous middleware handles events again in a new run after the first one stopped.
+func TestPipe_HandlerChainRestarts(t *testing.T) {
+	handler := subscription.Chain(
+		subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error { return nil }),
+		subscription.WithPartitioning(2, nil),
+		subscription.WithConcurrency(2),
+	)
+
+	for run := range 2 {
+		s := newSettlements()
+		ctx, cancel := context.WithCancel(context.Background())
+		pipe := subscription.NewPipe(handler)
+		for seq := uint64(1); seq <= 5; seq++ {
+			pipe.Send(ctx, &subscription.ConsumeContext{Sequence: seq, Stream: "s-1"}, s.ack, s.nack)
+		}
+		s.waitAcked(t, 5)
+		cancel()
+		pipe.Wait()
+		if errs := s.nackErrors(); len(errs) != 0 {
+			t.Fatalf("run %d: nacked %v", run, errs)
+		}
+	}
+}
+
+// TestPipe_RunStopReachesDetachedHandlerContext verifies that the run stopping releases a
+// sender blocked on a full queue and drops queued events, even when middleware before the
+// hand-off detached the handler's context from the run.
+func TestPipe_RunStopReachesDetachedHandlerContext(t *testing.T) {
+	s := newSettlements()
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	var calls atomic.Int32
+	detach := func(next subscription.EventHandler) subscription.EventHandler {
+		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+			return next.HandleEvent(context.WithoutCancel(ctx), msg)
+		})
+	}
+	pipe := subscription.NewPipe(subscription.Chain(
+		subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
+			calls.Add(1)
+			started <- struct{}{}
+			<-release
+			return nil
+		}),
+		detach,
+		subscription.WithConcurrency(1),
+	))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sent := make(chan struct{})
+	go func() {
+		defer close(sent)
+		// One running, ten queued, and one more blocks on the full queue.
+		for seq := uint64(1); seq <= 12; seq++ {
+			pipe.Send(ctx, &subscription.ConsumeContext{Sequence: seq}, s.ack, s.nack)
+		}
+	}()
+	<-started
+	time.Sleep(20 * time.Millisecond) // let the sender block on the full queue
+	cancel()
+	select {
+	case <-sent:
+	case <-time.After(time.Second):
+		t.Fatal("sender stayed blocked after the run stopped")
+	}
+	close(release)
+	pipe.Wait()
+
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("handler called %d times, want only the event running when the run stopped", n)
+	}
+	if errs := s.nackErrors(); len(errs) != 0 {
+		t.Fatalf("nacked %v; want queued events dropped", errs)
+	}
+}

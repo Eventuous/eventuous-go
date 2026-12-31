@@ -286,32 +286,42 @@ func TestCommitter_BatchCountsEveryEvent(t *testing.T) {
 	}
 }
 
-// TestCommitter_WaitForCapacity verifies that WaitForCapacity blocks once too many
-// positions wait behind a gap, gives up when its context ends, and returns once the gap
-// is filled, while Commit itself never blocks.
+// TestCommitter_WaitForCapacity verifies that WaitForCapacity blocks an event too far
+// past the frontier, also while the events before it are still being handled and none was
+// committed, gives up when its context ends, and returns once the frontier moves, while
+// Commit itself never blocks.
 func TestCommitter_WaitForCapacity(t *testing.T) {
 	store := newMemCheckpointStore()
 	committer := subscription.NewCheckpointCommitter(store, "sub-window", 1, 0)
 	ctx := context.Background()
 
-	// Sequence 1 is missing: 1000 positions fill the window, and more are still taken.
+	// Nothing handled yet: the window holds sequences 1 to 1000.
+	if err := committer.WaitForCapacity(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- committer.WaitForCapacity(ctx, 1001) }()
+	select {
+	case err := <-waited:
+		t.Fatalf("WaitForCapacity returned %v past the window with nothing committed", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Sequence 1 is missing: positions past the window are still taken.
 	for seq := uint64(2); seq <= 1002; seq++ {
 		if err := committer.Commit(ctx, seq, seq); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	waited := make(chan error, 1)
-	go func() { waited <- committer.WaitForCapacity(ctx) }()
 	select {
 	case err := <-waited:
-		t.Fatalf("WaitForCapacity returned %v with a full window", err)
+		t.Fatalf("WaitForCapacity returned %v behind a gap", err)
 	case <-time.After(50 * time.Millisecond):
 	}
 
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := committer.WaitForCapacity(cancelled); !errors.Is(err, context.Canceled) {
+	if err := committer.WaitForCapacity(cancelled, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("WaitForCapacity with a cancelled context returned %v", err)
 	}
 
@@ -476,5 +486,64 @@ func TestCommitter_NoTimerWriteAfterClose(t *testing.T) {
 	}
 	if pos := store.getPosition("sub-closed"); pos == nil || *pos != 7 {
 		t.Fatalf("checkpoint = %v, want 7 from Close's flush", pos)
+	}
+}
+
+// ctxStore records the contexts it is called with and waits for each to end before
+// returning its error.
+type ctxStore struct {
+	calls chan context.Context
+}
+
+func (s *ctxStore) GetCheckpoint(context.Context, string) (subscription.Checkpoint, error) {
+	return subscription.Checkpoint{}, nil
+}
+
+func (s *ctxStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
+	s.calls <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type tenantKey struct{}
+
+// TestCommitter_TimerContext verifies that timer writes keep the values of the context
+// given with TimerContext and are cancelled with it, without reporting an error.
+func TestCommitter_TimerContext(t *testing.T) {
+	store := &ctxStore{calls: make(chan context.Context, 1)}
+	var reported atomic.Int32
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), tenantKey{}, "t-1"))
+	defer cancel()
+	committer := subscription.NewCheckpointCommitter(store, "sub-timer-ctx", 100, 10*time.Millisecond,
+		subscription.TimerContext(ctx),
+		subscription.OnCommitError(func(error) { reported.Add(1) }),
+	)
+	if err := committer.Commit(context.Background(), 1, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	var writeCtx context.Context
+	select {
+	case writeCtx = <-store.calls:
+	case <-time.After(time.Second):
+		t.Fatal("no timer write")
+	}
+	if v := writeCtx.Value(tenantKey{}); v != "t-1" {
+		t.Fatalf("timer write context value = %v, want t-1", v)
+	}
+
+	cancel()
+	select {
+	case <-writeCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("timer write not cancelled with the context")
+	}
+	// The lock is free again once the cancelled write returns.
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancelFlush()
+	go func() { <-store.calls }()
+	_ = committer.Close(flushCtx)
+	if n := reported.Load(); n != 0 {
+		t.Fatalf("reported %d errors for a cancelled timer write", n)
 	}
 }

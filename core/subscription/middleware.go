@@ -55,8 +55,9 @@ func WithLogging(logger *slog.Logger) Middleware {
 // while limit*10 events are queued. Each event is settled when the handler is done with
 // it (see Pipe), so events complete, and are acknowledged, out of order.
 //
-// Workers start on the first event and stop when the context given to Pipe.Send is
-// cancelled (the event's own context when called without a Pipe).
+// Workers start on the first event of a subscription run and stop when the context
+// given to Pipe.Send is cancelled (the event's own context when called without a Pipe),
+// so the same handler chain can be started again.
 // Middleware before this one in Chain sees HandleEvent return at hand-off; put logging
 // and tracing after it.
 //
@@ -138,14 +139,23 @@ type asyncWork struct {
 }
 
 // asyncWorker runs the next handler on a fixed number of goroutines fed by a bounded
-// queue, after AsyncHandlingFilter in .NET Eventuous.
+// queue, after AsyncHandlingFilter in .NET Eventuous. Each subscription run gets its own
+// goroutines and queue, so a handler chain can be reused across runs.
 type asyncWorker struct {
 	next        EventHandler
 	concurrency int
-	queue       chan asyncWork
-	start       sync.Once
+	buffer      int
 	serial      bool // wait for work handed off downstream before taking the next event
 	unordered   bool // events reach next out of receive order
+
+	mu   sync.Mutex
+	runs map[context.Context]*workerRun // keyed by the run's context
+}
+
+// workerRun is the goroutines and queue of an asyncWorker for one subscription run.
+type workerRun struct {
+	life  context.Context
+	queue chan asyncWork
 
 	// mu guards closing the queue: senders hold it for reading, so the queue is never
 	// closed under a send.
@@ -157,29 +167,32 @@ func newAsyncWorker(next EventHandler, concurrency, buffer int) *asyncWorker {
 	return &asyncWorker{
 		next:        next,
 		concurrency: concurrency,
-		queue:       make(chan asyncWork, buffer),
+		buffer:      buffer,
+		runs:        make(map[context.Context]*workerRun),
 	}
 }
 
 // send queues msg and returns. It blocks while the queue is full.
 func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
-	w.start.Do(func() {
-		// Workers live as long as the subscription run, not a handler call's context.
-		life := ctx
-		if msg.settlement != nil {
-			life = msg.settlement.ctx
-		}
-		w.run(life)
-	})
+	// Workers live as long as the subscription run, not a handler call's context.
+	life := ctx
+	if msg.settlement != nil {
+		life = msg.settlement.ctx
+	}
 
 	// Before queueing, as a worker can be done with the message before the send returns.
 	done := msg.Defer(ctx)
+	if err := stopErr(ctx, life); err != nil {
+		done(err)
+		return err
+	}
 
-	w.mu.RLock()
-	defer w.mu.RUnlock()
+	r := w.runFor(life)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
-	if w.closed {
-		err := ctx.Err()
+	if r.closed {
+		err := stopErr(ctx, life)
 		if err == nil {
 			err = context.Canceled
 		}
@@ -187,21 +200,37 @@ func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
 		return err
 	}
 	select {
-	case w.queue <- asyncWork{ctx: ctx, msg: msg, done: done}:
+	case r.queue <- asyncWork{ctx: ctx, msg: msg, done: done}:
 		return nil
 	case <-ctx.Done():
-		done(ctx.Err())
-		return ctx.Err()
+	case <-life.Done():
 	}
+	err := stopErr(ctx, life)
+	done(err)
+	return err
 }
 
-// run starts the goroutines, which stop once ctx is cancelled and the queue is drained.
-func (w *asyncWorker) run(ctx context.Context) {
+// runFor returns the run for life, starting its goroutines on first use.
+func (w *asyncWorker) runFor(life context.Context) *workerRun {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if r, ok := w.runs[life]; ok {
+		return r
+	}
+	r := &workerRun{life: life, queue: make(chan asyncWork, w.buffer)}
+	w.runs[life] = r
+	w.start(r)
+	return r
+}
+
+// start starts the goroutines of r, which stop once its context is cancelled and the
+// queue is drained.
+func (w *asyncWorker) start(r *workerRun) {
 	for range w.concurrency {
 		go func() {
-			for work := range w.queue {
+			for work := range r.queue {
 				// Queued before the stop: drop it without handling, it was never decided.
-				if err := work.ctx.Err(); err != nil {
+				if err := stopErr(work.ctx, r.life); err != nil {
 					work.done(err)
 					continue
 				}
@@ -218,12 +247,25 @@ func (w *asyncWorker) run(ctx context.Context) {
 		}()
 	}
 	go func() {
-		<-ctx.Done()
+		<-r.life.Done()
+		r.mu.Lock()
+		r.closed = true
+		close(r.queue)
+		r.mu.Unlock()
+
 		w.mu.Lock()
-		w.closed = true
-		close(w.queue)
+		delete(w.runs, r.life)
 		w.mu.Unlock()
 	}()
+}
+
+// stopErr returns the error of whichever of the handler call's context and the run's
+// context has ended, preferring the run's, or nil if neither has.
+func stopErr(ctx, life context.Context) error {
+	if err := life.Err(); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // hashKey returns a partition index in [0, count) for the given key using FNV-1a.

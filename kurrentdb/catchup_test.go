@@ -441,18 +441,16 @@ func TestCatchUp_CheckpointStoreError_Stops(t *testing.T) {
 	}
 }
 
-// runWriteKey marks the context passed to Start; checkpoint writes made through the
-// run (acks and the final flush) inherit it, timer writes do not.
-type runWriteKey struct{}
-
-// timerOnlyFailingStore rejects only checkpoint writes started by the interval timer.
+// timerOnlyFailingStore rejects only checkpoint writes started by the interval timer,
+// told apart by their deadline: acks write with the run's context, which has none, and
+// the final flush, which has one too, runs only once Start is stopping.
 type timerOnlyFailingStore struct {
 	*memCheckpointStore
 	err error
 }
 
 func (f timerOnlyFailingStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
-	if ctx.Value(runWriteKey{}) == nil {
+	if _, ok := ctx.Deadline(); ok {
 		return f.err
 	}
 	return f.memCheckpointStore.StoreCheckpoint(ctx, cp)
@@ -477,7 +475,7 @@ func TestCatchUp_TimerCheckpointError_Stops(t *testing.T) {
 		kdb.WithCheckpointCommit(100, time.Second),
 	)
 
-	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), runWriteKey{}, true))
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() { errCh <- sub.Start(ctx) }()
@@ -489,5 +487,87 @@ func TestCatchUp_TimerCheckpointError_Stops(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("Start kept running after the timer's checkpoint write failed")
+	}
+}
+
+// TestCatchUp_FailureBeatsLateCancel checks that Start returns a handler failure that
+// stopped the run even when the caller cancels right after it.
+func TestCatchUp_FailureBeatsLateCancel(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	stream := eventuous.NewStreamName("CatchUpLateCancel", uuid.New().String())
+	appendTestEvents(t, s, stream, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wantErr := errors.New("projection failed")
+	failing := subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+		done := msg.Defer(ctx)
+		done(wantErr)
+		cancel()
+		return nil
+	})
+
+	sub := kdb.NewCatchUp(client, c, "test-late-cancel-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(failing),
+	)
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Start returned %v, want %v", err, wantErr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return")
+	}
+}
+
+// TestCatchUp_CheckpointIgnoresHandlerChanges checks that the stored checkpoint is the
+// position the subscription received, not one a handler wrote into the message.
+func TestCatchUp_CheckpointIgnoresHandlerChanges(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	stream := eventuous.NewStreamName("CatchUpMutate", uuid.New().String())
+	appendTestEvents(t, s, stream, 3)
+
+	collector := newCollectingHandler(3)
+	rewrite := func(next subscription.EventHandler) subscription.EventHandler {
+		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+			msg.Position += 1000
+			msg.Sequence += 1000
+			return next.HandleEvent(ctx, msg)
+		})
+	}
+
+	cpStore := newMemCheckpointStore()
+	sub := kdb.NewCatchUp(client, c, "test-mutate-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(collector),
+		kdb.WithCheckpointStore(cpStore),
+		kdb.WithMiddleware(rewrite),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	if got := collector.wait(10 * time.Second); len(got) != 3 {
+		cancel()
+		t.Fatalf("handled %d events, want 3", len(got))
+	}
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Start returned %v", err)
+	}
+
+	cp, _ := cpStore.GetCheckpoint(context.Background(), "test-mutate-sub")
+	if cp.Position == nil || *cp.Position != 2 {
+		t.Fatalf("checkpoint = %v, want 2", cp.Position)
 	}
 }
