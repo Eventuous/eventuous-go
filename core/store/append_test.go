@@ -145,7 +145,13 @@ func TestAppend_WithMetadataIsCopiedPerEvent(t *testing.T) {
 	if _, ok := md["id"]; ok {
 		t.Error("amendment mutated the metadata passed to WithMetadata")
 	}
-	events, _ := s.ReadEvents(ctx, stream, 0, 10)
+	events, err := s.ReadEvents(ctx, stream, 0, 10)
+	if err != nil {
+		t.Fatalf("ReadEvents: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("got %d events, want 2", len(events))
+	}
 	for i, e := range events {
 		if e.Metadata["id"] != e.ID.String() {
 			t.Errorf("event %d id metadata = %v, want %s", i, e.Metadata["id"], e.ID)
@@ -166,7 +172,10 @@ func TestStoreAggregate_WithMetadata(t *testing.T) {
 		t.Fatalf("StoreAggregate: %v", err)
 	}
 
-	events, _ := s.ReadEvents(ctx, stream, 0, 10)
+	events, err := s.ReadEvents(ctx, stream, 0, 10)
+	if err != nil {
+		t.Fatalf("ReadEvents: %v", err)
+	}
 	if len(events) != 1 {
 		t.Fatalf("got %d events, want 1", len(events))
 	}
