@@ -66,13 +66,14 @@ func (s *Persistent) Start(ctx context.Context) error {
 	}
 
 	// Try to create the persistent subscription (auto-create if not exists).
-	if err := s.ensureSubscription(ctx); err != nil {
+	created, err := s.ensureSubscription(ctx)
+	if err != nil {
 		return fmt.Errorf("kurrentdb: persistent subscription %q: create: %w", s.id, err)
 	}
 
 	strategy := s.config.failureStrategy
 	if strategy == nil {
-		strategy = s.defaultFailureStrategy(ctx)
+		strategy = s.defaultFailureStrategy(created)
 	}
 
 	// Connect to the persistent subscription.
@@ -240,18 +241,16 @@ func (s *Persistent) fail(sub *kurrentdb.PersistentSubscription, strategy Failur
 	return nil
 }
 
-// ensureSubscription creates the persistent subscription group if it does not already exist.
-func (s *Persistent) ensureSubscription(ctx context.Context) error {
+// ensureSubscription creates the persistent subscription group if it does not
+// already exist. It reports whether it created the group.
+func (s *Persistent) ensureSubscription(ctx context.Context) (bool, error) {
 	if s.config.stream != nil {
 		err := s.client.CreatePersistentSubscription(ctx, string(*s.config.stream), s.id,
 			kurrentdb.PersistentStreamSubscriptionOptions{
 				Settings:  s.groupSettings(),
 				StartFrom: s.config.startFrom,
 			})
-		if err != nil && !isAlreadyExists(err) {
-			return err
-		}
-		return nil
+		return createdGroup(err)
 	}
 
 	// $all subscription.
@@ -260,32 +259,29 @@ func (s *Persistent) ensureSubscription(ctx context.Context) error {
 		StartFrom: s.config.startFromAll,
 		Filter:    s.config.filter,
 	}
-	err := s.client.CreatePersistentSubscriptionToAll(ctx, s.id, opts)
-	if err != nil && !isAlreadyExists(err) {
-		return err
-	}
-	return nil
+	return createdGroup(s.client.CreatePersistentSubscriptionToAll(ctx, s.id, opts))
 }
 
-// defaultFailureStrategy retries up to the max retry count of the group, which
-// may have been created with other settings, then parks. When the group
-// settings can't be read, it always retries and leaves parking to the server.
-func (s *Persistent) defaultFailureStrategy(ctx context.Context) FailureStrategy {
-	var info *kurrentdb.PersistentSubscriptionInfo
-	var err error
-	if s.config.stream != nil {
-		info, err = s.client.GetPersistentSubscriptionInfo(ctx, string(*s.config.stream), s.id, kurrentdb.GetPersistentSubscriptionOptions{})
-	} else {
-		info, err = s.client.GetPersistentSubscriptionInfoToAll(ctx, s.id, kurrentdb.GetPersistentSubscriptionOptions{})
+// createdGroup maps the result of creating a group: an existing group is not an error.
+func createdGroup(err error) (bool, error) {
+	if err == nil {
+		return true, nil
 	}
-	if err != nil || info.Settings == nil {
-		s.logger.Warn("failed to read subscription group settings, leaving parking to the server",
-			"group", s.id,
-			"error", err,
-		)
-		return func(error, int) FailureAction { return FailureRetry }
+	if isAlreadyExists(err) {
+		return false, nil
 	}
-	return RetryThenPark(int(info.Settings.MaxRetryCount))
+	return false, err
+}
+
+// defaultFailureStrategy retries up to the group's max retry count, then parks.
+// The limit is known only when this subscription created the group. For an
+// existing group, which may have other settings, it always retries and the
+// server parks the event when the group's retries run out.
+func (s *Persistent) defaultFailureStrategy(created bool) FailureStrategy {
+	if created {
+		return RetryThenPark(int(s.config.maxRetryCount))
+	}
+	return func(error, int) FailureAction { return FailureRetry }
 }
 
 // groupSettings returns the settings used to create the subscription group.
