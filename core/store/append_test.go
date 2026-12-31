@@ -6,6 +6,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"math"
 	"reflect"
 	"testing"
 
@@ -236,4 +237,117 @@ func TestAppend_RejectsNonMetadataAmendments(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppend_SharedMetadataMapIsCopiedPerEvent(t *testing.T) {
+	stampID := store.WithAmendEvent(func(e store.NewStreamEvent) store.NewStreamEvent {
+		e.Metadata["id"] = e.ID.String()
+		return e
+	})
+	shared := eventuous.Metadata{}
+
+	tests := []struct {
+		name string
+		opts []store.AppendOption
+	}{
+		{"shared by append amendment", []store.AppendOption{
+			store.WithAmendAppend(func(p store.ProposedAppend) store.ProposedAppend {
+				for i := range p.Events {
+					p.Events[i].Metadata = shared
+				}
+				return p
+			}),
+			stampID,
+		}},
+		{"shared by event amendment", []store.AppendOption{
+			store.WithAmendEvent(func(e store.NewStreamEvent) store.NewStreamEvent {
+				e.Metadata = shared
+				return e
+			}),
+			stampID,
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := memstore.New()
+			stream := eventuous.StreamName("counter-shared")
+
+			if _, err := store.Append(ctx, s, stream, eventuous.VersionNoStream, []any{added{}, added{}}, tt.opts...); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+
+			events, err := s.ReadEvents(ctx, stream, 0, 10)
+			if err != nil {
+				t.Fatalf("ReadEvents: %v", err)
+			}
+			if len(events) != 2 {
+				t.Fatalf("got %d events, want 2", len(events))
+			}
+			for i, e := range events {
+				if e.Metadata["id"] != e.ID.String() {
+					t.Errorf("event %d id metadata = %v, want %s", i, e.Metadata["id"], e.ID)
+				}
+			}
+			if len(shared) != 0 {
+				t.Errorf("shared map was written: %v", shared)
+			}
+		})
+	}
+}
+
+// measured is an event that is not deeply equal to itself when it holds a NaN.
+type measured struct{ Value float64 }
+
+func TestAppend_SelfUnequalPayload(t *testing.T) {
+	nan := measured{Value: math.NaN()}
+
+	tests := []struct {
+		name string
+		opt  store.AppendOption
+	}{
+		{"no-op append amendment", store.WithAmendAppend(func(p store.ProposedAppend) store.ProposedAppend { return p })},
+		{"no-op event amendment", store.WithAmendEvent(func(e store.NewStreamEvent) store.NewStreamEvent { return e })},
+		{"same-type replacement stores the original", store.WithAmendEvent(func(e store.NewStreamEvent) store.NewStreamEvent {
+			e.Payload = measured{Value: 1}
+			return e
+		})},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := memstore.New()
+			stream := eventuous.StreamName("counter-nan")
+
+			if _, err := store.Append(ctx, s, stream, eventuous.VersionNoStream, []any{nan}, tt.opt); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+
+			events, err := s.ReadEvents(ctx, stream, 0, 10)
+			if err != nil {
+				t.Fatalf("ReadEvents: %v", err)
+			}
+			if len(events) != 1 {
+				t.Fatalf("got %d events, want 1", len(events))
+			}
+			if got, ok := events[0].Payload.(measured); !ok || !math.IsNaN(got.Value) {
+				t.Errorf("payload = %v, want the original NaN event", events[0].Payload)
+			}
+		})
+	}
+
+	t.Run("different-type replacement is rejected", func(t *testing.T) {
+		s := memstore.New()
+		_, err := store.Append(context.Background(), s, "counter-nan", eventuous.VersionNoStream, []any{nan},
+			store.WithAmendEvent(func(e store.NewStreamEvent) store.NewStreamEvent {
+				e.Payload = added{}
+				return e
+			}),
+		)
+		if !errors.Is(err, store.ErrInvalidAmendment) {
+			t.Fatalf("err = %v, want ErrInvalidAmendment", err)
+		}
+	})
 }

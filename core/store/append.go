@@ -103,21 +103,18 @@ func Append(
 		Events:   make([]ProposedEvent, len(events)),
 	}
 	for i, e := range events {
-		md := make(eventuous.Metadata, len(o.metadata))
-		for k, v := range o.metadata {
-			md[k] = v
-		}
-		proposed.Events[i] = ProposedEvent{Payload: e, Metadata: md}
+		proposed.Events[i] = ProposedEvent{Payload: e, Metadata: copyMetadata(o.metadata)}
 	}
 	for _, amend := range o.amendAppend {
 		amended := amend(proposed)
 		if err := checkAppendAmendment(proposed, amended, events); err != nil {
 			return AppendResult{}, err
 		}
+		// Each event gets its own map, so a map an amendment shares between
+		// events cannot carry one event's keys to another.
 		for i := range amended.Events {
-			if amended.Events[i].Metadata == nil {
-				amended.Events[i].Metadata = eventuous.Metadata{}
-			}
+			amended.Events[i].Payload = events[i]
+			amended.Events[i].Metadata = copyMetadata(amended.Events[i].Metadata)
 		}
 		proposed = amended
 	}
@@ -126,14 +123,11 @@ func Append(
 	for i, e := range proposed.Events {
 		evt := NewStreamEvent{ID: uuid.New(), Payload: e.Payload, Metadata: e.Metadata}
 		for _, amend := range o.amendEvent {
-			if evt.Metadata == nil {
-				evt.Metadata = eventuous.Metadata{}
-			}
 			amended := amend(evt)
-			if amended.ID != evt.ID || !reflect.DeepEqual(amended.Payload, evt.Payload) {
+			if amended.ID != evt.ID || !samePayload(events[i], amended.Payload) {
 				return AppendResult{}, fmt.Errorf("%w: event %d ID or payload changed", ErrInvalidAmendment, i)
 			}
-			evt = amended
+			evt = NewStreamEvent{ID: evt.ID, Payload: events[i], Metadata: copyMetadata(amended.Metadata)}
 		}
 		if len(evt.Metadata) == 0 {
 			evt.Metadata = nil
@@ -155,9 +149,29 @@ func checkAppendAmendment(before, after ProposedAppend, payloads []any) error {
 		return fmt.Errorf("%w: %d events proposed, %d returned", ErrInvalidAmendment, len(payloads), len(after.Events))
 	}
 	for i, e := range after.Events {
-		if !reflect.DeepEqual(e.Payload, payloads[i]) {
+		if !samePayload(payloads[i], e.Payload) {
 			return fmt.Errorf("%w: event %d payload changed", ErrInvalidAmendment, i)
 		}
 	}
 	return nil
+}
+
+// samePayload reports whether an amendment left a payload unchanged. A payload
+// that is not deeply equal to itself, such as one holding a NaN or a func, is
+// accepted when the type is unchanged; Append then stores the original payload
+// anyway, so a replacement it cannot detect is never written.
+func samePayload(original, amended any) bool {
+	if reflect.DeepEqual(original, amended) {
+		return true
+	}
+	return !reflect.DeepEqual(original, original) && reflect.TypeOf(original) == reflect.TypeOf(amended)
+}
+
+// copyMetadata returns a new, non-nil copy of md.
+func copyMetadata(md eventuous.Metadata) eventuous.Metadata {
+	out := make(eventuous.Metadata, len(md))
+	for k, v := range md {
+		out[k] = v
+	}
+	return out
 }
