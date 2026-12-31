@@ -6,6 +6,7 @@ package command_test
 import (
 	"errors"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -23,8 +24,9 @@ const (
 // TestREADMESnippetsMatchExamples keeps the README quick start in step with the
 // compiled examples, ignoring indentation, in both directions:
 //   - every paragraph of every Go snippet in the README must appear verbatim in
-//     one of the example files, and the README imports must be exactly the
-//     examples' imports (apart from the memstore test stand-in);
+//     one of the example files; the README must have exactly one imports
+//     snippet, holding only imports, which must be exactly the examples'
+//     imports (apart from the memstore test stand-in);
 //   - every paragraph between README:begin and README:end markers in the example
 //     files must appear verbatim in the README, so a deletion is caught too.
 //
@@ -44,9 +46,13 @@ func TestREADMESnippetsMatchExamples(t *testing.T) {
 		examples[i] = normalize(file)
 	}
 
+	importBlocks := 0
 	for _, block := range goBlocks(readme) {
-		if strings.HasPrefix(block, "import (") {
-			readmeImports := imports(t, "README.md", "package readme\n"+block)
+		if strings.HasPrefix(block, "import") {
+			importBlocks++
+			source := "package readme\n" + block
+			readmeOnlyImports(t, source)
+			readmeImports := imports(t, "README.md", source)
 			exampleImports := map[string]bool{}
 			for i, file := range exampleFiles {
 				for spec := range imports(t, fmt.Sprintf("example %d", i), file) {
@@ -73,6 +79,10 @@ func TestREADMESnippetsMatchExamples(t *testing.T) {
 				t.Errorf("README snippet not found in the example tests:\n%s", paragraph)
 			}
 		}
+	}
+
+	if importBlocks != 1 {
+		t.Errorf("README has %d Go import snippets, want exactly 1", importBlocks)
 	}
 
 	normalizedReadme := normalize(readme)
@@ -115,6 +125,23 @@ func imports(t *testing.T, name, source string) map[string]bool {
 		specs[path] = true
 	}
 	return specs
+}
+
+// readmeOnlyImports fails unless the README imports snippet holds nothing but
+// import declarations, since nothing else in that snippet is checked.
+func readmeOnlyImports(t *testing.T, source string) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "README.md", source, 0)
+	if err != nil {
+		t.Fatalf("parsing the README imports snippet: %v", err)
+	}
+	for _, decl := range file.Decls {
+		if gen, ok := decl.(*ast.GenDecl); !ok || gen.Tok != token.IMPORT {
+			// Line 1 is the package clause added in front of the snippet.
+			t.Errorf("README imports snippet has a non-import declaration on its line %d", fset.Position(decl.Pos()).Line-1)
+		}
+	}
 }
 
 // goBlocks returns the contents of the ```go fenced blocks in a Markdown text.
