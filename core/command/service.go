@@ -11,7 +11,6 @@ import (
 	eventuous "github.com/eventuous/eventuous-go/core"
 	"github.com/eventuous/eventuous-go/core/codec"
 	"github.com/eventuous/eventuous-go/core/store"
-	"github.com/google/uuid"
 )
 
 // CommandHandler is the interface for command handling, enabling decorators (e.g., OTel).
@@ -27,6 +26,7 @@ type Service[S any] struct {
 	fold     func(S, any) S
 	zero     S
 	handlers map[reflect.Type]untypedHandler[S]
+	options  serviceOptions
 }
 
 // New creates a functional command service.
@@ -37,6 +37,7 @@ func New[S any](
 	typeMap *codec.TypeMap,
 	fold func(S, any) S,
 	zero S,
+	opts ...ServiceOption,
 ) *Service[S] {
 	if typeMap == nil {
 		panic("command: typeMap must not be nil")
@@ -48,6 +49,7 @@ func New[S any](
 		fold:     fold,
 		zero:     zero,
 		handlers: make(map[reflect.Type]untypedHandler[S]),
+		options:  newServiceOptions(opts),
 	}
 }
 
@@ -58,7 +60,7 @@ func New[S any](
 //  3. LoadState from store (using handler's Expected state)
 //  4. Call handler.Act(ctx, state, command) → new events
 //  5. If no new events, return current state (no-op)
-//  6. Append new events to store (each as NewStreamEvent with uuid.New())
+//  6. Append new events to store, applying handler and service amendments
 //  7. Fold new events into state for the result
 //  8. Return Result[S]
 func (svc *Service[S]) Handle(ctx context.Context, command any) (*Result[S], error) {
@@ -94,15 +96,8 @@ func (svc *Service[S]) Handle(ctx context.Context, command any) (*Result[S], err
 	}
 
 	// Step 6: Append new events to store.
-	streamEvents := make([]store.NewStreamEvent, len(newEvents))
-	for i, e := range newEvents {
-		streamEvents[i] = store.NewStreamEvent{
-			ID:      uuid.New(),
-			Payload: e,
-		}
-	}
-
-	appendResult, err := svc.writer.AppendEvents(ctx, stream, version, streamEvents)
+	opts := commandAppendOptions(h.amend, command, svc.options.append)
+	appendResult, err := store.Append(ctx, svc.writer, stream, version, newEvents, opts...)
 	if err != nil {
 		return nil, err
 	}

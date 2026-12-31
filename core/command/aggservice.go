@@ -23,6 +23,7 @@ type AggregateService[S any] struct {
 	fold     func(S, any) S
 	zero     S
 	handlers map[reflect.Type]untypedAggHandler[S]
+	options  serviceOptions
 }
 
 // untypedAggHandler erases the command type for storage in the handlers map.
@@ -30,6 +31,7 @@ type untypedAggHandler[S any] struct {
 	expected eventuous.ExpectedState
 	id       func(any) string
 	act      func(ctx context.Context, agg *aggregate.Aggregate[S], cmd any) error
+	amend    func(cmd any) []store.AppendOption
 }
 
 // NewAggregateService creates an aggregate-based command service.
@@ -40,6 +42,7 @@ func NewAggregateService[S any](
 	typeMap *codec.TypeMap,
 	fold func(S, any) S,
 	zero S,
+	opts ...ServiceOption,
 ) *AggregateService[S] {
 	if typeMap == nil {
 		panic("command: typeMap must not be nil")
@@ -51,6 +54,7 @@ func NewAggregateService[S any](
 		fold:     fold,
 		zero:     zero,
 		handlers: make(map[reflect.Type]untypedAggHandler[S]),
+		options:  newServiceOptions(opts),
 	}
 }
 
@@ -63,7 +67,7 @@ func NewAggregateService[S any](
 //  5. For IsNew: call agg.EnsureNew(). For IsExisting: call agg.EnsureExists().
 //  6. Call handler.act(ctx, agg, command)
 //  7. If no changes on aggregate, return current state (no-op)
-//  8. Store aggregate using store.StoreAggregate
+//  8. Store aggregate using store.StoreAggregate, applying handler and service amendments
 //  9. Return Result[S] with updated state
 func (svc *AggregateService[S]) Handle(ctx context.Context, command any) (*Result[S], error) {
 	// Step 1: Look up handler by command type.
@@ -116,7 +120,8 @@ func (svc *AggregateService[S]) Handle(ctx context.Context, command any) (*Resul
 	}
 
 	// Step 8: Persist changes.
-	appendResult, err := store.StoreAggregate(ctx, svc.writer, stream, agg)
+	opts := commandAppendOptions(h.amend, command, svc.options.append)
+	appendResult, err := store.StoreAggregate(ctx, svc.writer, stream, agg, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -151,8 +156,9 @@ type AggregateHandler[C any, S any] struct {
 	Act func(ctx context.Context, agg *aggregate.Aggregate[S], cmd C) error
 }
 
-// OnAggregate registers an aggregate handler on the service.
-func OnAggregate[C any, S any](svc *AggregateService[S], h AggregateHandler[C, S]) {
+// OnAggregate registers an aggregate handler on the service. Options add
+// amendments applied to the events the command produces before they are stored.
+func OnAggregate[C any, S any](svc *AggregateService[S], h AggregateHandler[C, S], opts ...HandlerOption[C]) {
 	var zero C
 	cmdType := reflect.TypeOf(zero)
 	svc.handlers[cmdType] = untypedAggHandler[S]{
@@ -163,5 +169,6 @@ func OnAggregate[C any, S any](svc *AggregateService[S], h AggregateHandler[C, S
 		act: func(ctx context.Context, agg *aggregate.Aggregate[S], cmd any) error {
 			return h.Act(ctx, agg, cmd.(C))
 		},
+		amend: appendOptions(opts),
 	}
 }
