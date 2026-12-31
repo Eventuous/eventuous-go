@@ -250,6 +250,9 @@ func (s *Store) DeleteStream(ctx context.Context, stream eventuous.StreamName, e
 // The expected version is validated against the data stream first to honor
 // optimistic concurrency — if the stream version doesn't match, the truncation
 // is rejected before touching metadata.
+//
+// The other metadata of the stream (max age, max count, ACL, custom values) is
+// kept: only $tb changes.
 func (s *Store) TruncateStream(
 	ctx context.Context,
 	stream eventuous.StreamName,
@@ -289,19 +292,90 @@ func (s *Store) TruncateStream(
 		}
 	}
 
-	meta := &kurrentdb.StreamMetadata{}
-	meta.SetTruncateBefore(position)
-
-	opts := kurrentdb.AppendToStreamOptions{
-		StreamState: kurrentdb.Any{},
-	}
-
-	_, err := s.client.SetStreamMetadata(ctx, string(stream), opts, *meta)
+	// KurrentDB can't change a single metadata value, so read the current
+	// metadata, set $tb and write it all back, checking the metadata stream
+	// revision. If the metadata changed in between, start again from the read.
+	tb, err := json.Marshal(position)
 	if err != nil {
 		return fmt.Errorf("kurrentdb: truncate stream %q: %w", stream, err)
 	}
 
-	return nil
+	for attempt := 1; ; attempt++ {
+		props, state, err := s.readStreamMetadata(ctx, stream)
+		if err != nil {
+			return fmt.Errorf("kurrentdb: truncate stream %q: %w", stream, err)
+		}
+
+		props["$tb"] = tb
+		data, err := json.Marshal(props)
+		if err != nil {
+			return fmt.Errorf("kurrentdb: truncate stream %q: serialize metadata: %w", stream, err)
+		}
+
+		_, err = s.client.AppendToStream(ctx, metadataStream(stream), kurrentdb.AppendToStreamOptions{
+			StreamState: state,
+		}, kurrentdb.EventData{
+			ContentType: kurrentdb.ContentTypeJson,
+			EventType:   "$metadata",
+			Data:        data,
+		})
+		if err == nil {
+			return nil
+		}
+		if !isWrongExpectedVersion(err) || attempt == truncateMetadataAttempts {
+			return fmt.Errorf("kurrentdb: truncate stream %q: %w", stream, err)
+		}
+	}
+}
+
+// truncateMetadataAttempts limits how many times TruncateStream rereads the
+// metadata when it changes between the read and the write.
+const truncateMetadataAttempts = 10
+
+// metadataStream returns the name of the stream that holds the metadata of
+// the given stream.
+func metadataStream(stream eventuous.StreamName) string {
+	return "$$" + string(stream)
+}
+
+// readStreamMetadata reads the latest metadata of a stream as raw JSON values,
+// so custom values keep their exact form, and returns the state of the
+// metadata stream to use as the expected state when writing it back.
+func (s *Store) readStreamMetadata(
+	ctx context.Context,
+	stream eventuous.StreamName,
+) (map[string]json.RawMessage, kurrentdb.StreamState, error) {
+	props := map[string]json.RawMessage{}
+
+	rs, err := s.client.ReadStream(ctx, metadataStream(stream), kurrentdb.ReadStreamOptions{
+		From:      kurrentdb.End{},
+		Direction: kurrentdb.Backwards,
+	}, 1)
+	if err != nil {
+		if isStreamNotFound(err) {
+			return props, kurrentdb.NoStream{}, nil
+		}
+		return nil, nil, fmt.Errorf("read metadata: %w", err)
+	}
+	defer rs.Close()
+
+	event, err := rs.Recv()
+	if err != nil {
+		if errors.Is(err, io.EOF) || isStreamNotFound(err) {
+			return props, kurrentdb.NoStream{}, nil
+		}
+		return nil, nil, fmt.Errorf("read metadata: %w", err)
+	}
+
+	recorded := event.OriginalEvent()
+	if err := json.Unmarshal(recorded.Data, &props); err != nil {
+		return nil, nil, fmt.Errorf("parse metadata: %w", err)
+	}
+	if props == nil {
+		props = map[string]json.RawMessage{}
+	}
+
+	return props, kurrentdb.StreamRevision{Value: recorded.EventNumber}, nil
 }
 
 // mapExpectedVersion converts an Eventuous ExpectedVersion to a KurrentDB StreamState.
