@@ -71,8 +71,10 @@ Composing them:
 
 - `WithPartitioning` then more asynchronous middleware: a partition worker runs the next handler in
   a *scope* that collects the parts deferred under it, and waits for them before taking its next
-  message. Same-key messages never run at the same time. `Defer` must therefore be called before
-  `HandleEvent` returns.
+  message. Same-key messages never run at the same time, however many hand-offs follow. The scope
+  stays on the message after the hand-off (it is not restored), so later workers' `Defer` calls join
+  it; each worker that sets a scope does so after the channel hand-off, which keeps it race-free.
+  A handler error is settled before the wait. `Defer` must be called before `HandleEvent` returns.
 - `WithConcurrency(n > 1)` then `WithPartitioning`: the concurrency workers have already lost receive
   order, and the partition cannot restore it. Such messages fail with `ErrUnorderedPartitioning`
   rather than being silently reordered. `WithConcurrency(1)` keeps order and is allowed.

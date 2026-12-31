@@ -496,3 +496,99 @@ func TestPipe_DeadlineDropsMessages(t *testing.T) {
 		t.Errorf("acks = %d, want 1", n)
 	}
 }
+
+// TestPipe_PartitionWaitsForNestedDeferredWork verifies that a partition waits for work
+// deferred after several asynchronous hand-offs, including work the handler defers itself.
+func TestPipe_PartitionWaitsForNestedDeferredWork(t *testing.T) {
+	const total = 6
+
+	var (
+		active  atomic.Int32
+		maxSeen atomic.Int32
+		mu      sync.Mutex
+		order   []uint64
+	)
+	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		if cur := active.Add(1); cur > maxSeen.Load() {
+			maxSeen.Store(cur)
+		}
+		done := msg.Defer()
+		go func() {
+			time.Sleep(3 * time.Millisecond)
+			mu.Lock()
+			order = append(order, msg.Sequence)
+			mu.Unlock()
+			active.Add(-1)
+			done(nil)
+		}()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	chain := subscription.Chain(h,
+		subscription.WithPartitioning(1, nil),
+		subscription.WithConcurrency(2),
+		subscription.WithConcurrency(2),
+	)
+	pipe := subscription.NewPipe(chain)
+	acks := newSettlements()
+	for i := 1; i <= total; i++ {
+		msg := makeMsg("same-key")
+		msg.Sequence = uint64(i)
+		pipe.Send(ctx, msg, acks.ack, acks.nack)
+	}
+	acks.waitAcked(t, total)
+	cancel()
+	pipe.Wait()
+
+	if got := maxSeen.Load(); got != 1 {
+		t.Errorf("same-key events in progress at once = %d, want 1", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, seq := range order {
+		if seq != uint64(i+1) {
+			t.Fatalf("completion order = %v, want receive order", order)
+		}
+	}
+}
+
+// TestPipe_PartitionFailsBeforeDeferredWork verifies that a partitioned handler's error
+// fails the message right away, without waiting for work it deferred.
+func TestPipe_PartitionFailsBeforeDeferredWork(t *testing.T) {
+	wantErr := errors.New("boom")
+	release := make(chan struct{})
+	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		done := msg.Defer()
+		go func() {
+			<-release
+			done(nil)
+		}()
+		return wantErr
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pipe := subscription.NewPipe(subscription.Chain(h, subscription.WithPartitioning(1, nil)))
+	acks := newSettlements()
+	pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack)
+
+	select {
+	case <-acks.signal:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("failure was not reported while deferred work was pending")
+	}
+	if errs := acks.nackErrors(); len(errs) != 1 || !errors.Is(errs[0], wantErr) {
+		t.Errorf("nacks = %v, want %v", errs, wantErr)
+	}
+	close(release)
+	cancel()
+	pipe.Wait()
+	if n := acks.ackCount(); n != 0 {
+		t.Errorf("acks = %d, want 0", n)
+	}
+}

@@ -83,13 +83,20 @@ type handlingScope struct {
 	pending sync.WaitGroup
 }
 
-// handleInScope runs next for msg and waits until every part it deferred is done.
+// handleInScope runs next for msg and waits until every part deferred under it is done,
+// including parts that asynchronous workers after it defer later.
+//
+// The scope is not restored afterwards: workers that msg was handed to read it when they
+// defer, and the code that handed msg here no longer reads it. A nested worker sets its
+// own scope before running its next handler, after the channel hand-off.
 func handleInScope(ctx context.Context, next EventHandler, msg *ConsumeContext) error {
-	outer := msg.scope
 	sc := &handlingScope{}
 	msg.scope = sc
 	err := next.HandleEvent(ctx, msg)
-	msg.scope = outer
+	if err != nil && msg.settlement != nil {
+		// Settle the failure now rather than after the deferred parts finish.
+		msg.settlement.failed(msg, err)
+	}
 	sc.pending.Wait()
 	return err
 }
@@ -108,13 +115,7 @@ type settlement struct {
 // end records that one worker is done with msg.
 func (s *settlement) end(msg *ConsumeContext, err error) {
 	if err != nil {
-		if s.stopping(err) {
-			// Never decided: don't ack, so it is delivered again.
-			s.settled.Store(true)
-		} else if s.trySettle() {
-			// A failure is final, no need to wait for the other workers.
-			s.fail(msg, err)
-		}
+		s.failed(msg, err)
 	}
 
 	if s.workers.Add(-1) != 0 {
@@ -127,6 +128,17 @@ func (s *settlement) end(msg *ConsumeContext, err error) {
 	}
 	if ackErr := s.ack(s.ctx, msg); ackErr != nil && !s.stopping(ackErr) {
 		s.fail(msg, ackErr)
+	}
+}
+
+// failed records that handling msg ended with err.
+func (s *settlement) failed(msg *ConsumeContext, err error) {
+	if s.stopping(err) {
+		// Never decided: don't ack, so it is delivered again.
+		s.settled.Store(true)
+	} else if s.trySettle() {
+		// A failure is final, no need to wait for the other workers.
+		s.fail(msg, err)
 	}
 }
 
