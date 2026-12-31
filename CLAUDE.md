@@ -15,10 +15,10 @@ Go port of [Eventuous](https://github.com/Eventuous/eventuous), a production-gra
 (cd otel && go build ./...)
 
 # Run all core tests (no infrastructure needed)
-(cd core && go test ./...)
+(cd core && go test -count=1 ./...)
 
 # Run all core tests with race detector
-(cd core && go test -race ./...)
+(cd core && go test -race -count=1 ./...)
 
 # Run kurrentdb integration tests (uses testcontainers — Docker required)
 (cd kurrentdb && go test -race -timeout 300s ./...)

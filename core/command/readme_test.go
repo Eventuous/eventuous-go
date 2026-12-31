@@ -4,6 +4,8 @@
 package command_test
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"strings"
 	"testing"
@@ -20,7 +22,13 @@ const (
 //     one of the example files, and every import line in one of their imports;
 //   - every paragraph between README:begin and README:end markers in the example
 //     files must appear verbatim in the README, so a deletion is caught too.
+//
+// The README and the kurrentdb example live outside the core module, so the
+// test is skipped when core is tested on its own (e.g. from the module cache).
 func TestREADMESnippetsMatchExamples(t *testing.T) {
+	if _, err := os.Stat("../../README.md"); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("not in a full repository checkout: ../../README.md is missing")
+	}
 	readme := readFile(t, "../../README.md")
 	exampleFiles := []string{
 		readFile(t, "example_test.go"),

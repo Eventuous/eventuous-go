@@ -204,8 +204,9 @@ otel/                     OpenTelemetry tracing + metrics
 (cd kurrentdb && go build ./...)
 (cd otel && go build ./...)
 
-# Test core (no infrastructure needed)
-(cd core && go test ./...)
+# Test core (no infrastructure needed). -count=1 bypasses the test cache, which
+# does not notice README.md changes checked by core/command/readme_test.go
+(cd core && go test -count=1 ./...)
 
 # Test kurrentdb (uses testcontainers — Docker required)
 (cd kurrentdb && go test -timeout 300s ./...)
