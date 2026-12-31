@@ -26,4 +26,6 @@ type ConsumeContext struct {
 	SubscriptionID string
 
 	settlement *settlement // set by Pipe.Send; nil when the handler is called directly
+	scope      *handlingScope
+	unordered  bool // handed off by a worker that does not keep receive order
 }

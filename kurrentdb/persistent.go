@@ -111,7 +111,10 @@ func (s *Persistent) Start(ctx context.Context) error {
 
 		// Skip system events (event types starting with $).
 		if strings.HasPrefix(recorded.EventType, "$") {
-			if err := sub.Ack(resolved); err != nil {
+			settleMu.Lock()
+			err := sub.Ack(resolved)
+			settleMu.Unlock()
+			if err != nil {
 				s.logger.Debug("failed to ack system event",
 					"eventType", recorded.EventType,
 					"error", err,

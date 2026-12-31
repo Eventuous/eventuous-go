@@ -51,8 +51,9 @@ func (p *Pipe) Wait() {
 }
 
 // Defer tells the pipe that msg is still being handled after HandleEvent returns.
-// Call the returned function exactly once with the outcome; the message is settled when
-// every deferred part, and HandleEvent itself, are done. Later calls are ignored.
+// Call it before HandleEvent returns, then call the returned function exactly once with
+// the outcome; the message is settled when every deferred part, and HandleEvent itself,
+// are done. Later calls are ignored.
 //
 // Without a Pipe (a handler called directly) Defer returns a function that does nothing.
 func (m *ConsumeContext) Defer() func(err error) {
@@ -61,10 +62,36 @@ func (m *ConsumeContext) Defer() func(err error) {
 		return func(error) {}
 	}
 	s.workers.Add(1)
+	sc := m.scope
+	if sc != nil {
+		sc.pending.Add(1)
+	}
 	var once sync.Once
 	return func(err error) {
-		once.Do(func() { s.end(m, err) })
+		once.Do(func() {
+			s.end(m, err)
+			if sc != nil {
+				sc.pending.Done()
+			}
+		})
 	}
+}
+
+// handlingScope collects the parts of a message deferred while one worker runs the next
+// handler, so that worker can wait for them.
+type handlingScope struct {
+	pending sync.WaitGroup
+}
+
+// handleInScope runs next for msg and waits until every part it deferred is done.
+func handleInScope(ctx context.Context, next EventHandler, msg *ConsumeContext) error {
+	outer := msg.scope
+	sc := &handlingScope{}
+	msg.scope = sc
+	err := next.HandleEvent(ctx, msg)
+	msg.scope = outer
+	sc.pending.Wait()
+	return err
 }
 
 // settlement tracks the workers handling one message, after AsyncConsumeContext in .NET Eventuous.

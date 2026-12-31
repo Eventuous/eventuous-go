@@ -5,7 +5,9 @@ package subscription_test
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,18 +226,32 @@ func TestCommitter_OutOfOrder(t *testing.T) {
 	}
 }
 
+// failingOnceStore rejects its first write.
+type failingOnceStore struct {
+	*memCheckpointStore
+	failed atomic.Bool
+}
+
+func (s *failingOnceStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
+	if s.failed.CompareAndSwap(false, true) {
+		return errors.New("store unavailable")
+	}
+	return s.memCheckpointStore.StoreCheckpoint(ctx, cp)
+}
+
 // TestCommitter_IntervalKeepsTicking verifies that the interval flush keeps running after
-// a tick with nothing to store, and stops after Close.
+// a tick with nothing to store: the only write that can succeed here is a timer retry.
 func TestCommitter_IntervalKeepsTicking(t *testing.T) {
-	store := newMemCheckpointStore()
+	store := &failingOnceStore{memCheckpointStore: newMemCheckpointStore()}
 	committer := subscription.NewCheckpointCommitter(store, "sub-tick", 1000, 20*time.Millisecond)
 
 	// Let a tick pass with nothing to store.
 	time.Sleep(50 * time.Millisecond)
 
+	// The interval has elapsed, so this writes at once, and the write fails.
 	ctx := context.Background()
-	if err := committer.Commit(ctx, 7, 1); err != nil {
-		t.Fatal(err)
+	if err := committer.Commit(ctx, 7, 1); err == nil {
+		t.Fatal("expected the first write to fail")
 	}
 	deadline := time.Now().Add(time.Second)
 	for {
@@ -243,11 +259,29 @@ func TestCommitter_IntervalKeepsTicking(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("interval flush did not store the position")
+			t.Fatal("interval flush did not retry the position")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 	if err := committer.Close(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCommitter_BatchCountsEveryEvent verifies that the batch size counts events, also
+// when one commit fills a gap and moves the frontier past several of them.
+func TestCommitter_BatchCountsEveryEvent(t *testing.T) {
+	store := newMemCheckpointStore()
+	committer := subscription.NewCheckpointCommitter(store, "sub-batch", 3, 0)
+	ctx := context.Background()
+
+	for _, seq := range []uint64{2, 3, 1} {
+		if err := committer.Commit(ctx, seq*10, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pos := store.getPosition("sub-batch")
+	if pos == nil || *pos != 30 {
+		t.Fatalf("checkpoint = %v, want 30 after a batch of 3 events", pos)
 	}
 }

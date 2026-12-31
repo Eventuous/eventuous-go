@@ -41,8 +41,8 @@ When a worker ends (port of `AsyncHandlingFilter.DelayedConsume`):
 - the last worker to end settles it with `ack` if nobody settled it before. An `ack` error goes to
   `nack`. The last worker also releases `Pipe.Wait`.
 
-So a message that passes through `WithConcurrency` and then `WithPartitioning` is settled once,
-after the partition worker is done (.NET PR 672). Worker counting uses atomics; settle-once is a
+So a message that passes through `WithPartitioning` and then `WithConcurrency` is settled once,
+after the last worker is done (.NET PR 672). Worker counting uses atomics; settle-once is a
 compare-and-swap.
 
 A `ConsumeContext` that never went through a `Pipe` (a handler called directly, as in unit tests)
@@ -67,19 +67,30 @@ That is what lets `Pipe.Wait` return.
 Middleware placed before an asynchronous one sees `HandleEvent` return at hand-off, so logging and
 tracing belong after it in `Chain` (inside). Middleware placed after it runs on the worker.
 
+Composing them:
+
+- `WithPartitioning` then more asynchronous middleware: a partition worker runs the next handler in
+  a *scope* that collects the parts deferred under it, and waits for them before taking its next
+  message. Same-key messages never run at the same time. `Defer` must therefore be called before
+  `HandleEvent` returns.
+- `WithConcurrency(n > 1)` then `WithPartitioning`: the concurrency workers have already lost receive
+  order, and the partition cannot restore it. Such messages fail with `ErrUnorderedPartitioning`
+  rather than being silently reordered. `WithConcurrency(1)` keeps order and is allowed.
+
 ## Checkpoints (catch-up)
 
 The catch-up subscription creates a `CheckpointCommitter` when it has a checkpoint store. Its ack
 commits `(position, sequence)`; the committer stores the highest position with no unacknowledged
 sequence before it. Sequences are assigned by the receive loop, starting at 1, to every message it
 sends to the pipe. A dropped or failed message is never acknowledged, so the checkpoint stays
-before it.
+before it. The batch size counts every event the frontier passes, also when one ack fills a gap.
 
 Batching defaults to the .NET ones (100 positions or 5 s), configurable with
 `WithCheckpointCommit(batchSize, interval)`.
 
 Failure keeps today's catch-up behaviour: the nack cancels the run with the handler error as its
-cause and `Start` returns it. (A configurable failure strategy is out of scope.)
+cause and `Start` returns it. The receive loop checks the run context before dispatching each event, because
+the client can still return buffered events after cancellation. (A configurable failure strategy is out of scope.)
 
 Shutdown, whatever ended the loop: cancel the run context, `pipe.Wait()`, then `committer.Close`
 with a non-cancelled context, which flushes the last gap-free position.
@@ -92,7 +103,7 @@ until `Close`.
 
 It goes through the same `Pipe`, with ack and nack closing over the resolved event. The KurrentDB
 client's `Ack`/`Nack` write to one gRPC stream and are not safe to call concurrently, so they are
-serialised with a mutex. On shutdown it waits for the pipe before closing the subscription; dropped
+serialised with a mutex, the receive loop's ack of system events included. On shutdown it waits for the pipe before closing the subscription; dropped
 messages are redelivered by the server. Nack policy is unchanged (retry); #11 owns that.
 
 ## Conformance

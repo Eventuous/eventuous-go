@@ -5,6 +5,7 @@ package subscription
 
 import (
 	"context"
+	"errors"
 	"hash/fnv"
 	"log/slog"
 	"sync"
@@ -57,12 +58,22 @@ func WithLogging(logger *slog.Logger) Middleware {
 // Workers start on the first event and stop when that event's context is cancelled.
 // Middleware before this one in Chain sees HandleEvent return at hand-off; put logging
 // and tracing after it.
+//
+// With a limit above 1, events reach the next handler out of receive order, so
+// WithPartitioning cannot come after it (see ErrUnorderedPartitioning). Put
+// WithPartitioning first instead.
 func WithConcurrency(limit int) Middleware {
 	return func(next EventHandler) EventHandler {
 		w := newAsyncWorker(next, limit, limit*asyncBufferPerWorker)
+		w.unordered = limit > 1
 		return HandlerFunc(w.send)
 	}
 }
+
+// ErrUnorderedPartitioning fails an event that reaches WithPartitioning from a
+// WithConcurrency with a limit above 1, which has lost the receive order the partition
+// would keep per key.
+var ErrUnorderedPartitioning = errors.New("subscription: WithPartitioning after WithConcurrency cannot keep per-key order")
 
 // WithPartitioning distributes events across count goroutines by partition key and
 // returns without waiting for them, like WithConcurrency. keyFunc extracts the partition
@@ -70,8 +81,10 @@ func WithConcurrency(limit int) Middleware {
 // go to the same partition, which handles them one at a time, so ordering is preserved
 // per key. HandleEvent blocks while the partition has 10 events queued.
 //
-// An event that passes through several asynchronous middleware is settled once, when the
-// last of them is done with it.
+// A partition takes its next event only once the previous one is fully handled, including
+// work that asynchronous middleware after it handed off, so same-key events never run at
+// the same time. An event that passes through several asynchronous middleware is settled
+// once, when the last of them is done with it.
 func WithPartitioning(count int, keyFunc func(*ConsumeContext) string) Middleware {
 	if keyFunc == nil {
 		keyFunc = func(msg *ConsumeContext) string {
@@ -83,9 +96,13 @@ func WithPartitioning(count int, keyFunc func(*ConsumeContext) string) Middlewar
 		partitions := make([]*asyncWorker, count)
 		for i := range partitions {
 			partitions[i] = newAsyncWorker(next, 1, asyncBufferPerWorker)
+			partitions[i].serial = true
 		}
 
 		return HandlerFunc(func(ctx context.Context, msg *ConsumeContext) error {
+			if msg.unordered {
+				return ErrUnorderedPartitioning
+			}
 			return partitions[hashKey(keyFunc(msg), count)].send(ctx, msg)
 		})
 	}
@@ -108,6 +125,8 @@ type asyncWorker struct {
 	concurrency int
 	queue       chan asyncWork
 	start       sync.Once
+	serial      bool // wait for work handed off downstream before taking the next event
+	unordered   bool // events reach next out of receive order
 
 	// mu guards closing the queue: senders hold it for reading, so the queue is never
 	// closed under a send.
@@ -134,8 +153,12 @@ func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
 	defer w.mu.RUnlock()
 
 	if w.closed {
-		done(context.Canceled)
-		return context.Canceled
+		err := ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		done(err)
+		return err
 	}
 	select {
 	case w.queue <- asyncWork{ctx: ctx, msg: msg, done: done}:
@@ -156,7 +179,12 @@ func (w *asyncWorker) run(ctx context.Context) {
 					work.done(err)
 					continue
 				}
-				work.done(w.next.HandleEvent(work.ctx, work.msg))
+				work.msg.unordered = work.msg.unordered || w.unordered
+				if w.serial {
+					work.done(handleInScope(work.ctx, w.next, work.msg))
+				} else {
+					work.done(w.next.HandleEvent(work.ctx, work.msg))
+				}
 			}
 		}()
 	}

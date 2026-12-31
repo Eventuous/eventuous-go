@@ -83,7 +83,7 @@ func (c *CheckpointCommitter) Commit(ctx context.Context, position uint64, seque
 		startSeq = c.uncommittedSeq
 	}
 
-	advanced := false
+	crossed := 0
 	for {
 		next := startSeq + 1
 		pos, ok := c.pending[next]
@@ -95,16 +95,17 @@ func (c *CheckpointCommitter) Commit(ctx context.Context, position uint64, seque
 		c.uncommittedSeq = next
 		c.uncommittedPos = pos
 		c.hasUncommittedPos = true
-		advanced = true
+		crossed++
 	}
 
-	if !advanced {
+	if crossed == 0 {
 		// Gap detected or nothing new to advance.
 		return nil
 	}
 
-	// We advanced — decide whether to actually write to the store.
-	c.count++
+	// We advanced — count every event the frontier crossed, then decide whether to
+	// actually write to the store.
+	c.count += crossed
 
 	shouldCommit := false
 	if c.batchSize > 0 && c.count >= c.batchSize {

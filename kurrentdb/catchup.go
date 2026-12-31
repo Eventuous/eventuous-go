@@ -124,13 +124,15 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 	for {
 		event := sub.Recv()
 
-		if event.SubscriptionDropped != nil {
+		// Checked before dispatching: the client can still return buffered events after
+		// the run is cancelled.
+		if runCtx.Err() != nil || event.SubscriptionDropped != nil {
 			// If context was cancelled, treat as clean shutdown.
 			if ctx.Err() != nil {
 				return nil
 			}
 			// A handler failure stopped the run.
-			if cause := context.Cause(runCtx); cause != nil && cause != context.Canceled {
+			if cause := context.Cause(runCtx); cause != nil && (cause != context.Canceled || event.SubscriptionDropped == nil) {
 				return cause
 			}
 			return fmt.Errorf("kurrentdb: catch-up subscription %q: dropped: %w", s.id, event.SubscriptionDropped.Error)

@@ -308,10 +308,10 @@ func TestCatchUp_Concurrent_CommitsLastPosition(t *testing.T) {
 		kdb.WithHandler(slow),
 		kdb.WithCheckpointStore(cpStore),
 		kdb.WithMiddleware(
-			subscription.WithConcurrency(4),
 			subscription.WithPartitioning(4, func(msg *subscription.ConsumeContext) string {
 				return fmt.Sprint(msg.Position)
 			}),
+			subscription.WithConcurrency(4),
 		),
 	)
 

@@ -160,8 +160,8 @@ func TestPipe_OutOfOrderCompletion(t *testing.T) {
 	}
 }
 
-// TestPipe_NestedAsyncSettlesOnce verifies that a message passing through concurrency and
-// then partitioning is settled once, after the partition worker is done with it.
+// TestPipe_NestedAsyncSettlesOnce verifies that a message passing through partitioning and
+// then concurrency is settled once, after the last worker is done with it.
 func TestPipe_NestedAsyncSettlesOnce(t *testing.T) {
 	wantErr := errors.New("boom")
 
@@ -189,8 +189,8 @@ func TestPipe_NestedAsyncSettlesOnce(t *testing.T) {
 			defer cancel()
 
 			chain := subscription.Chain(h,
-				subscription.WithConcurrency(2),
 				subscription.WithPartitioning(2, nil),
+				subscription.WithConcurrency(2),
 			)
 			pipe := subscription.NewPipe(chain)
 
@@ -211,8 +211,8 @@ func TestPipe_NestedAsyncSettlesOnce(t *testing.T) {
 				},
 			)
 
-			// The concurrency worker has handed off to the partition by now or soon; nothing
-			// may settle before the handler is released.
+			// The partition worker has handed off to the concurrency worker by now or soon;
+			// nothing may settle before the handler is released.
 			select {
 			case <-settled:
 				t.Fatal("message settled before the handler finished")
@@ -367,4 +367,132 @@ func TestPipe_CommitsGapFreePosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitPosition(20)
+}
+
+// TestPipe_PartitionWaitsForDownstream verifies that a partition followed by more
+// asynchronous middleware still handles same-key events one at a time, in order.
+func TestPipe_PartitionWaitsForDownstream(t *testing.T) {
+	const total = 10
+
+	var (
+		active  atomic.Int32
+		maxSeen atomic.Int32
+		mu      sync.Mutex
+		order   []uint64
+	)
+	h := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		if cur := active.Add(1); cur > maxSeen.Load() {
+			maxSeen.Store(cur)
+		}
+		time.Sleep(2 * time.Millisecond)
+		mu.Lock()
+		order = append(order, msg.Sequence)
+		mu.Unlock()
+		active.Add(-1)
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	chain := subscription.Chain(h,
+		subscription.WithPartitioning(2, nil),
+		subscription.WithConcurrency(4),
+	)
+	pipe := subscription.NewPipe(chain)
+	acks := newSettlements()
+	for i := 1; i <= total; i++ {
+		msg := makeMsg("same-key")
+		msg.Sequence = uint64(i)
+		pipe.Send(ctx, msg, acks.ack, acks.nack)
+	}
+	acks.waitAcked(t, total)
+	cancel()
+	pipe.Wait()
+
+	if got := maxSeen.Load(); got != 1 {
+		t.Errorf("same-key handlers active at once = %d, want 1", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i, seq := range order {
+		if seq != uint64(i+1) {
+			t.Fatalf("handling order = %v, want receive order", order)
+		}
+	}
+}
+
+// TestPipe_PartitionAfterConcurrency verifies that partitioning after an unordered
+// concurrency hand-off is rejected rather than silently reordering keys, and that a
+// single concurrency worker, which keeps order, is allowed.
+func TestPipe_PartitionAfterConcurrency(t *testing.T) {
+	tests := []struct {
+		name    string
+		limit   int
+		wantErr error
+	}{
+		{name: "limit above 1 is rejected", limit: 2, wantErr: subscription.ErrUnorderedPartitioning},
+		{name: "limit 1 keeps order", limit: 1, wantErr: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			chain := subscription.Chain(noopHandler(),
+				subscription.WithConcurrency(tt.limit),
+				subscription.WithPartitioning(2, nil),
+			)
+			pipe := subscription.NewPipe(chain)
+			acks := newSettlements()
+			pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack)
+
+			deadline := time.After(5 * time.Second)
+			for acks.ackCount()+len(acks.nackErrors()) == 0 {
+				select {
+				case <-acks.signal:
+				case <-deadline:
+					t.Fatal("message was not settled")
+				}
+			}
+			cancel()
+			pipe.Wait()
+
+			errs := acks.nackErrors()
+			if tt.wantErr == nil {
+				if len(errs) != 0 || acks.ackCount() != 1 {
+					t.Errorf("acks = %d, nacks = %v, want one ack", acks.ackCount(), errs)
+				}
+				return
+			}
+			if len(errs) != 1 || !errors.Is(errs[0], tt.wantErr) {
+				t.Errorf("nacks = %v, want %v", errs, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestPipe_DeadlineDropsMessages verifies that a message sent to a worker stopped by an
+// expired deadline is dropped, not failed.
+func TestPipe_DeadlineDropsMessages(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	pipe := subscription.NewPipe(subscription.Chain(noopHandler(), subscription.WithConcurrency(1)))
+	acks := newSettlements()
+	pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack) // starts the workers
+	acks.waitAcked(t, 1)
+
+	<-ctx.Done()
+	time.Sleep(10 * time.Millisecond) // let the worker close its queue
+	pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack)
+	pipe.Wait()
+
+	if errs := acks.nackErrors(); len(errs) != 0 {
+		t.Errorf("nacks = %v, want the message dropped", errs)
+	}
+	if n := acks.ackCount(); n != 1 {
+		t.Errorf("acks = %d, want 1", n)
+	}
 }
