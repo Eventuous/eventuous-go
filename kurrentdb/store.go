@@ -138,6 +138,8 @@ func (s *Store) readStream(
 	opts kurrentdb.ReadStreamOptions,
 	count uint64,
 ) ([]store.StreamEvent, error) {
+	opts.ResolveLinkTos = true
+
 	rs, err := s.client.ReadStream(ctx, string(stream), opts, count)
 	if err != nil {
 		if isStreamNotFound(err) {
@@ -161,7 +163,13 @@ func (s *Store) readStream(
 			return nil, fmt.Errorf("kurrentdb: recv from stream %q: %w", stream, err)
 		}
 
-		recorded := resolved.OriginalEvent()
+		// For a link, decode the linked event and keep the link's position in
+		// the stream being read. Skip a link whose target was deleted.
+		original := resolved.OriginalEvent()
+		recorded := resolved.Event
+		if recorded == nil {
+			continue
+		}
 
 		payload, err := s.codec.Decode(recorded.Data, recorded.EventType)
 		if err != nil {
@@ -181,13 +189,13 @@ func (s *Store) readStream(
 			Payload:     payload,
 			Metadata:    meta,
 			ContentType: recorded.ContentType,
-			Position:    int64(recorded.EventNumber),
+			Position:    int64(original.EventNumber),
 			Created:     recorded.CreatedDate,
 		}
 		if resolved.Commit != nil {
 			se.GlobalPosition = *resolved.Commit
 		} else {
-			se.GlobalPosition = recorded.Position.Commit
+			se.GlobalPosition = original.Position.Commit
 		}
 
 		result = append(result, se)
