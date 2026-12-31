@@ -99,7 +99,7 @@ func (svc *Service[S]) Handle(ctx context.Context, command any) (*Result[S], err
 	opts := commandAppendOptions(h.amend, command, svc.options.append)
 	appendResult, err := store.Append(ctx, svc.writer, stream, version, newEvents, opts...)
 	if err != nil {
-		return nil, err
+		return nil, appendError(h.expected, eventuous.ErrStreamExists, err)
 	}
 
 	// Step 7: Build changes and fold new events into state.
