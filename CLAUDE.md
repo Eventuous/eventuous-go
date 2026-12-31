@@ -54,6 +54,7 @@ core/                              # github.com/eventuous/eventuous-go/core
     ├── memstore/                  # In-memory EventStore for unit testing
     ├── storetest/                 # Store conformance test suite (run by any store impl)
     ├── subtest/                   # Subscription conformance test suite
+    ├── commandtest/               # Given/when/then fixture for command services
     └── testdomain/                # Shared Booking domain (events, state, commands, codec setup)
 
 kurrentdb/                         # github.com/eventuous/eventuous-go/kurrentdb

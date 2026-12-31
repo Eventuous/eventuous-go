@@ -11,6 +11,8 @@ import (
 	eventuous "github.com/eventuous/eventuous-go/core"
 	"github.com/eventuous/eventuous-go/core/aggregate"
 	"github.com/eventuous/eventuous-go/core/command"
+	"github.com/eventuous/eventuous-go/core/store"
+	"github.com/eventuous/eventuous-go/core/test/commandtest"
 	"github.com/eventuous/eventuous-go/core/test/memstore"
 	"github.com/eventuous/eventuous-go/core/test/testdomain"
 )
@@ -91,22 +93,16 @@ func TestAggService_OnNew_Success(t *testing.T) {
 }
 
 func TestAggService_OnNew_FailsIfExists(t *testing.T) {
-	s := memstore.New()
-	svc := newAggService(s)
-	registerAggBookRoom(svc)
-
 	// Seed an existing event using the same stream name the service will use.
-	stream := aggStreamName("agg-booking-2")
-	seedEvents(t, s, stream, testdomain.RoomBooked{BookingID: "agg-booking-2", RoomID: "room-1", Price: 100.0})
-
-	cmd := testdomain.BookRoom{BookingID: "agg-booking-2", RoomID: "room-99", Price: 200.0}
-	_, err := svc.Handle(context.Background(), cmd)
-	if err == nil {
-		t.Fatal("expected error when aggregate already exists for IsNew, got nil")
-	}
-	if !errors.Is(err, aggregate.ErrAggregateExists) {
-		t.Errorf("expected ErrAggregateExists, got %v", err)
-	}
+	commandtest.New(t, func(s store.EventStore) command.CommandHandler[testdomain.BookingState] {
+		svc := command.NewAggregateService[testdomain.BookingState](s, s, testdomain.NewTypeMap(), testdomain.BookingFold, testdomain.BookingState{})
+		registerAggBookRoom(svc)
+		return svc
+	}).
+		Given(aggStreamName("agg-booking-2"), testdomain.RoomBooked{BookingID: "agg-booking-2", RoomID: "room-1", Price: 100.0}).
+		When(testdomain.BookRoom{BookingID: "agg-booking-2", RoomID: "room-99", Price: 200.0}).
+		ThenError(aggregate.ErrAggregateExists).
+		ThenStream(aggStreamName("agg-booking-2"), testdomain.RoomBooked{BookingID: "agg-booking-2", RoomID: "room-1", Price: 100.0})
 }
 
 // --- OnExisting tests ---

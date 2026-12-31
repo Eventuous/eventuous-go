@@ -11,6 +11,7 @@ import (
 	eventuous "github.com/eventuous/eventuous-go/core"
 	"github.com/eventuous/eventuous-go/core/command"
 	"github.com/eventuous/eventuous-go/core/store"
+	"github.com/eventuous/eventuous-go/core/test/commandtest"
 	"github.com/eventuous/eventuous-go/core/test/memstore"
 	"github.com/eventuous/eventuous-go/core/test/testdomain"
 	"github.com/google/uuid"
@@ -111,24 +112,15 @@ func TestService_OnNew_FailsIfStreamExists(t *testing.T) {
 // --- OnExisting tests ---
 
 func TestService_OnExisting_Success(t *testing.T) {
-	s := memstore.New()
-	svc := newService(s)
-	registerRecordPayment(svc)
-
-	stream := testdomain.BookingStream("booking-3")
-	seedEvents(t, s, stream, testdomain.RoomBooked{BookingID: "booking-3", RoomID: "room-7", Price: 200.0})
-
-	cmd := testdomain.RecordPayment{BookingID: "booking-3", Amount: 100.0}
-	result, err := svc.Handle(context.Background(), cmd)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if result.State.AmountPaid != 100.0 {
-		t.Errorf("expected AmountPaid=100.0, got %f", result.State.AmountPaid)
-	}
-	if len(result.Changes) != 1 {
-		t.Fatalf("expected 1 new event, got %d", len(result.Changes))
-	}
+	commandtest.New(t, func(s store.EventStore) command.CommandHandler[testdomain.BookingState] {
+		svc := command.New[testdomain.BookingState](s, s, testdomain.NewTypeMap(), testdomain.BookingFold, testdomain.BookingState{})
+		registerRecordPayment(svc)
+		return svc
+	}).
+		Given(testdomain.BookingStream("booking-3"), testdomain.RoomBooked{BookingID: "booking-3", RoomID: "room-7", Price: 200.0}).
+		When(testdomain.RecordPayment{BookingID: "booking-3", Amount: 100.0}).
+		ThenEvents(testdomain.PaymentRecorded{BookingID: "booking-3", Amount: 100.0}).
+		ThenState(testdomain.BookingState{ID: "booking-3", RoomID: "room-7", Price: 200.0, AmountPaid: 100.0, Active: true})
 }
 
 func TestService_OnExisting_FailsIfStreamMissing(t *testing.T) {
