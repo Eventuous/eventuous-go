@@ -441,6 +441,23 @@ func TestCatchUp_CheckpointStoreError_Stops(t *testing.T) {
 	}
 }
 
+// runWriteKey marks the context passed to Start; checkpoint writes made through the
+// run (acks and the final flush) inherit it, timer writes do not.
+type runWriteKey struct{}
+
+// timerOnlyFailingStore rejects only checkpoint writes started by the interval timer.
+type timerOnlyFailingStore struct {
+	*memCheckpointStore
+	err error
+}
+
+func (f timerOnlyFailingStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
+	if ctx.Value(runWriteKey{}) == nil {
+		return f.err
+	}
+	return f.memCheckpointStore.StoreCheckpoint(ctx, cp)
+}
+
 // TestCatchUp_TimerCheckpointError_Stops checks that on a quiet stream, where only the
 // interval timer writes the checkpoint, a failing store still stops the subscription.
 func TestCatchUp_TimerCheckpointError_Stops(t *testing.T) {
@@ -455,11 +472,12 @@ func TestCatchUp_TimerCheckpointError_Stops(t *testing.T) {
 	sub := kdb.NewCatchUp(client, c, "test-timer-store-fail-sub",
 		kdb.FromStream(stream),
 		kdb.WithHandler(newCollectingHandler(3)),
-		kdb.WithCheckpointStore(failingCheckpointStore{err: storeErr}),
-		kdb.WithCheckpointCommit(100, 50*time.Millisecond),
+		kdb.WithCheckpointStore(timerOnlyFailingStore{memCheckpointStore: newMemCheckpointStore(), err: storeErr}),
+		// Long enough that the acks normally leave the write to the timer.
+		kdb.WithCheckpointCommit(100, time.Second),
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), runWriteKey{}, true))
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() { errCh <- sub.Start(ctx) }()
