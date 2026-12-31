@@ -71,12 +71,19 @@ func TestWithRetry(t *testing.T) {
 			wantErr:     errPermanent,
 		},
 		{
-			name:        "context errors are not retried by default",
+			name:        "cancellation is not retried by default",
 			maxAttempts: 5,
 			opts:        []subscription.RetryOption{noWait},
-			errs:        []error{context.DeadlineExceeded},
+			errs:        []error{context.Canceled},
 			wantCalls:   1,
-			wantErr:     context.DeadlineExceeded,
+			wantErr:     context.Canceled,
+		},
+		{
+			name:        "handler timeout is retried by default",
+			maxAttempts: 5,
+			opts:        []subscription.RetryOption{noWait},
+			errs:        []error{context.DeadlineExceeded, context.DeadlineExceeded},
+			wantCalls:   3,
 		},
 		{
 			name:        "max attempts below one runs once",

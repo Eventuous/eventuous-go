@@ -53,15 +53,17 @@ func RetryBackoff(backoff BackoffFunc) RetryOption {
 }
 
 // RetryIf sets the predicate choosing which handler errors are retried. The
-// default retries every error except context cancellation and deadline errors.
+// default retries every error except context.Canceled. A handler's own
+// timeout (context.DeadlineExceeded) is retried; the subscription context
+// ending stops retrying anyway.
 func RetryIf(shouldRetry func(error) bool) RetryOption {
 	return func(c *retryConfig) {
 		c.shouldRetry = shouldRetry
 	}
 }
 
-func retryAnyButContext(err error) bool {
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+func retryAnyButCanceled(err error) bool {
+	return !errors.Is(err, context.Canceled)
 }
 
 // WithRetry calls the next handler up to maxAttempts times until it succeeds,
@@ -78,7 +80,7 @@ func retryAnyButContext(err error) bool {
 func WithRetry(maxAttempts int, opts ...RetryOption) Middleware {
 	cfg := retryConfig{
 		backoff:     ExponentialBackoff(100*time.Millisecond, 10*time.Second),
-		shouldRetry: retryAnyButContext,
+		shouldRetry: retryAnyButCanceled,
 	}
 	for _, opt := range opts {
 		opt(&cfg)
