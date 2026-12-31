@@ -5,8 +5,12 @@ package command_test
 
 import (
 	"errors"
+	"fmt"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -19,7 +23,8 @@ const (
 // TestREADMESnippetsMatchExamples keeps the README quick start in step with the
 // compiled examples, ignoring indentation, in both directions:
 //   - every paragraph of every Go snippet in the README must appear verbatim in
-//     one of the example files, and every import line in one of their imports;
+//     one of the example files, and the README imports must be exactly the
+//     examples' imports (apart from the memstore test stand-in);
 //   - every paragraph between README:begin and README:end markers in the example
 //     files must appear verbatim in the README, so a deletion is caught too.
 //
@@ -40,10 +45,25 @@ func TestREADMESnippetsMatchExamples(t *testing.T) {
 	}
 
 	for _, block := range goBlocks(readme) {
-		if imports, ok := strings.CutPrefix(block, "import ("); ok {
-			for _, line := range strings.Split(strings.TrimSuffix(imports, ")"), "\n") {
-				if want := normalize(line); strings.TrimSpace(want) != "" && !containsAny(examples, want) {
-					t.Errorf("README import not found in the example tests: %s", strings.TrimSpace(line))
+		if strings.HasPrefix(block, "import (") {
+			readmeImports := imports(t, "README.md", "package readme\n"+block)
+			exampleImports := map[string]bool{}
+			for i, file := range exampleFiles {
+				for spec := range imports(t, fmt.Sprintf("example %d", i), file) {
+					// memstore stands in for the KurrentDB store in the examples.
+					if !strings.Contains(spec, "/core/test/") {
+						exampleImports[spec] = true
+					}
+				}
+			}
+			for spec := range exampleImports {
+				if !readmeImports[spec] {
+					t.Errorf("import used by the example tests is missing from the README: %s", spec)
+				}
+			}
+			for spec := range readmeImports {
+				if !exampleImports[spec] {
+					t.Errorf("README import not used by the example tests: %s", spec)
 				}
 			}
 			continue
@@ -74,6 +94,27 @@ func readFile(t *testing.T, path string) string {
 		t.Fatalf("reading %s: %v", path, err)
 	}
 	return string(data)
+}
+
+// imports returns the import specs of Go source, as "name path" or "path".
+func imports(t *testing.T, name, source string) map[string]bool {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), name, source, parser.ImportsOnly)
+	if err != nil {
+		t.Fatalf("parsing imports of %s: %v", name, err)
+	}
+	specs := map[string]bool{}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			t.Fatalf("parsing imports of %s: %v", name, err)
+		}
+		if spec.Name != nil {
+			path = spec.Name.Name + " " + path
+		}
+		specs[path] = true
+	}
+	return specs
 }
 
 // goBlocks returns the contents of the ```go fenced blocks in a Markdown text.
