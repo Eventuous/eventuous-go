@@ -8,6 +8,7 @@ import (
 	"reflect"
 
 	eventuous "github.com/eventuous/eventuous-go/core"
+	"github.com/eventuous/eventuous-go/core/store"
 )
 
 // Handler defines how to process a specific command type.
@@ -27,10 +28,12 @@ type untypedHandler[S any] struct {
 	expected eventuous.ExpectedState
 	stream   func(any) eventuous.StreamName
 	act      func(ctx context.Context, state S, cmd any) ([]any, error)
+	amend    func(cmd any) []store.AppendOption
 }
 
-// On registers a command handler on the service.
-func On[C any, S any](svc *Service[S], h Handler[C, S]) {
+// On registers a command handler on the service. Options add amendments
+// applied to the events the command produces before they are stored.
+func On[C any, S any](svc *Service[S], h Handler[C, S], opts ...HandlerOption[C]) {
 	var zero C
 	cmdType := reflect.TypeOf(zero)
 	svc.handlers[cmdType] = untypedHandler[S]{
@@ -41,5 +44,6 @@ func On[C any, S any](svc *Service[S], h Handler[C, S]) {
 		act: func(ctx context.Context, state S, cmd any) ([]any, error) {
 			return h.Act(ctx, state, cmd.(C))
 		},
+		amend: appendOptions(opts),
 	}
 }

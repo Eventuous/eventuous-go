@@ -94,3 +94,43 @@ func TestMetadata_EmptyMetadata(t *testing.T) {
 		t.Errorf("CausationID() on nil = %q, want %q", got, "")
 	}
 }
+
+// TestMetadata_TraceContext verifies the trace context accessors and their .NET key strings.
+func TestMetadata_TraceContext(t *testing.T) {
+	tests := []struct {
+		name  string
+		meta  eventuous.Metadata
+		key   string
+		get   func(eventuous.Metadata) string
+		value string
+	}{
+		{"trace id", eventuous.Metadata{}.WithTraceID("trace-1"), "$traceId", eventuous.Metadata.TraceID, "trace-1"},
+		{"span id", eventuous.Metadata{}.WithSpanID("span-1"), "$spanId", eventuous.Metadata.SpanID, "span-1"},
+		{"trace id on nil", nil, "$traceId", eventuous.Metadata.TraceID, ""},
+		{"span id on nil", nil, "$spanId", eventuous.Metadata.SpanID, ""},
+		{"custom key", eventuous.Metadata(nil).With("tenant", "acme"), "tenant", func(m eventuous.Metadata) string { s, _ := m["tenant"].(string); return s }, "acme"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.get(tt.meta); got != tt.value {
+				t.Errorf("got %q, want %q", got, tt.value)
+			}
+			if tt.value != "" && tt.meta[tt.key] != tt.value {
+				t.Errorf("meta[%q] = %v, want %q", tt.key, tt.meta[tt.key], tt.value)
+			}
+		})
+	}
+}
+
+// TestMetadata_With_DoesNotMutateOriginal verifies With leaves the receiver unchanged.
+func TestMetadata_With_DoesNotMutateOriginal(t *testing.T) {
+	original := eventuous.Metadata{}.WithTraceID("trace-1")
+	_ = original.WithTraceID("trace-2").WithSpanID("span-2")
+
+	if got := original.TraceID(); got != "trace-1" {
+		t.Errorf("TraceID() = %q, want %q", got, "trace-1")
+	}
+	if got := original.SpanID(); got != "" {
+		t.Errorf("SpanID() = %q, want empty", got)
+	}
+}

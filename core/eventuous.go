@@ -78,6 +78,11 @@ const (
 	MetaCorrelationID = "eventuous.correlation-id"
 	MetaCausationID   = "eventuous.causation-id"
 	MetaMessageID     = "eventuous.message-id"
+	// MetaTraceID and MetaSpanID carry the trace context of the operation that
+	// produced the event. The key strings match .NET Eventuous, which has no
+	// parent span key since Eventuous/eventuous#393, so neither does Go.
+	MetaTraceID = "$traceId"
+	MetaSpanID  = "$spanId"
 )
 
 // clone returns a shallow copy of the Metadata map.
@@ -122,6 +127,46 @@ func (m Metadata) CausationID() string {
 func (m Metadata) WithCausationID(id string) Metadata {
 	out := m.clone()
 	out[MetaCausationID] = id
+	return out
+}
+
+// TraceID returns the trace ID stored in the metadata, or an empty string if
+// it is not set.
+func (m Metadata) TraceID() string {
+	if m == nil {
+		return ""
+	}
+	v, _ := m[MetaTraceID].(string)
+	return v
+}
+
+// WithTraceID returns a new Metadata with the given trace ID set.
+// The original Metadata is not modified.
+func (m Metadata) WithTraceID(id string) Metadata {
+	return m.With(MetaTraceID, id)
+}
+
+// SpanID returns the span ID stored in the metadata, or an empty string if it
+// is not set.
+func (m Metadata) SpanID() string {
+	if m == nil {
+		return ""
+	}
+	v, _ := m[MetaSpanID].(string)
+	return v
+}
+
+// WithSpanID returns a new Metadata with the given span ID set.
+// The original Metadata is not modified.
+func (m Metadata) WithSpanID(id string) Metadata {
+	return m.With(MetaSpanID, id)
+}
+
+// With returns a new Metadata with the given key set to value.
+// The original Metadata is not modified.
+func (m Metadata) With(key string, value any) Metadata {
+	out := m.clone()
+	out[key] = value
 	return out
 }
 

@@ -6,8 +6,6 @@ package store
 import (
 	"context"
 
-	"github.com/google/uuid"
-
 	eventuous "github.com/eventuous/eventuous-go/core"
 	"github.com/eventuous/eventuous-go/core/aggregate"
 )
@@ -43,24 +41,18 @@ func LoadAggregate[S any](
 
 // StoreAggregate appends the aggregate's pending changes to the stream.
 // Uses the aggregate's OriginalVersion for optimistic concurrency.
+// Options add metadata and amendments, as for Append.
 // If there are no changes, returns a no-op AppendResult.
 func StoreAggregate[S any](
 	ctx context.Context,
 	writer EventWriter,
 	stream eventuous.StreamName,
 	agg *aggregate.Aggregate[S],
+	opts ...AppendOption,
 ) (AppendResult, error) {
 	changes := agg.Changes()
 	if len(changes) == 0 {
 		return AppendResult{}, nil
-	}
-
-	events := make([]NewStreamEvent, len(changes))
-	for i, c := range changes {
-		events[i] = NewStreamEvent{
-			ID:      uuid.New(),
-			Payload: c,
-		}
 	}
 
 	var expected eventuous.ExpectedVersion
@@ -70,7 +62,7 @@ func StoreAggregate[S any](
 		expected = eventuous.ExpectedVersion(agg.OriginalVersion())
 	}
 
-	result, err := writer.AppendEvents(ctx, stream, expected, events)
+	result, err := Append(ctx, writer, stream, expected, changes, opts...)
 	if err != nil {
 		return AppendResult{}, err
 	}
