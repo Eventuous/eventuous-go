@@ -285,3 +285,99 @@ func TestCommitter_BatchCountsEveryEvent(t *testing.T) {
 		t.Fatalf("checkpoint = %v, want 30 after a batch of 3 events", pos)
 	}
 }
+
+// TestCommitter_BlocksBehindLargeGap verifies that Commit back-pressures once too many
+// positions wait behind a gap, lets the gap-filling position through, and gives up when
+// its context ends.
+func TestCommitter_BlocksBehindLargeGap(t *testing.T) {
+	store := newMemCheckpointStore()
+	committer := subscription.NewCheckpointCommitter(store, "sub-window", 1, 0)
+	ctx := context.Background()
+
+	// Sequence 1 is missing: 1000 positions fill the window.
+	for seq := uint64(2); seq <= 1001; seq++ {
+		if err := committer.Commit(ctx, seq, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	blocked := make(chan error, 1)
+	go func() { blocked <- committer.Commit(ctx, 1002, 1002) }()
+	select {
+	case err := <-blocked:
+		t.Fatalf("Commit returned %v with a full window", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancelledErr := make(chan error, 1)
+	go func() { cancelledErr <- committer.Commit(cancelled, 1003, 1003) }()
+	cancel()
+	select {
+	case err := <-cancelledErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Commit with a cancelled context returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Commit did not return when its context was cancelled")
+	}
+
+	// The gap-filling position is never blocked, and it frees the window.
+	if err := committer.Commit(ctx, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-blocked:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Commit stayed blocked after the gap was filled")
+	}
+	if pos := store.getPosition("sub-window"); pos == nil || *pos != 1002 {
+		t.Fatalf("checkpoint = %v, want 1002", pos)
+	}
+}
+
+// stuckStore blocks every write until its context ends.
+type stuckStore struct {
+	*memCheckpointStore
+	writing chan struct{}
+}
+
+func (s *stuckStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
+	select {
+	case s.writing <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestCommitter_CloseCancelsTimerWrite verifies that Close is not held by a stuck write
+// the interval timer started.
+func TestCommitter_CloseCancelsTimerWrite(t *testing.T) {
+	store := &stuckStore{memCheckpointStore: newMemCheckpointStore(), writing: make(chan struct{}, 1)}
+	committer := subscription.NewCheckpointCommitter(store, "sub-stuck", 1000, 20*time.Millisecond)
+	if err := committer.Commit(context.Background(), 7, 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-store.writing:
+	case <-time.After(time.Second):
+		t.Fatal("timer did not start a write")
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- committer.Close(closeCtx) }()
+	select {
+	case err := <-closed:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close returned %v, want its own deadline from the stuck final write", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close was held by the stuck timer write")
+	}
+}

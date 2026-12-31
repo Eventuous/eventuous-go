@@ -30,11 +30,27 @@ type CheckpointCommitter struct {
 	lastCommitTime    time.Time
 	timer             *time.Timer
 	closed            bool
+
+	maxPending  int           // out-of-order positions held before Commit blocks
+	advanced    chan struct{} // closed and replaced whenever the frontier moves
+	timerCtx    context.Context
+	cancelTimer context.CancelFunc
 }
+
+// timerWriteTimeout bounds a checkpoint write started by the interval timer, which holds
+// the committer's lock and so blocks acknowledgements while it runs.
+const timerWriteTimeout = 10 * time.Second
+
+// maxPendingPerBatch sets how many out-of-order positions a committer holds per event of
+// its batch size before Commit blocks, as in .NET Eventuous; at least 1000 are held.
+const maxPendingPerBatch = 1000
 
 // NewCheckpointCommitter creates a committer.
 // batchSize: commit after this many events (0 = no batch limit).
 // interval: commit at least this often (0 = no time limit).
+//
+// While batchSize*1000 (at least 1000) positions wait behind a gap, Commit blocks for
+// any position but the one that fills the gap, which back-pressures the handlers.
 func NewCheckpointCommitter(
 	store CheckpointStore,
 	subscriptionID string,
@@ -48,7 +64,10 @@ func NewCheckpointCommitter(
 		interval:       interval,
 		pending:        make(map[uint64]uint64),
 		lastCommitTime: time.Now(),
+		maxPending:     max(batchSize*maxPendingPerBatch, maxPendingPerBatch),
+		advanced:       make(chan struct{}),
 	}
+	c.timerCtx, c.cancelTimer = context.WithCancel(context.Background())
 
 	if interval > 0 {
 		// Under the lock, as the timer callback reads c.timer.
@@ -69,9 +88,24 @@ func NewCheckpointCommitter(
 //   - After sequence 2: commit position of seq 2
 //   - After sequence 4: DON'T commit (seq 3 is missing, gap detected)
 //   - When sequence 3 arrives: commit position of seq 4 (all gaps filled)
+//
+// Commit blocks while too many positions wait behind a gap, unless sequence is the next
+// one after the frontier; it returns ctx's error if ctx ends first.
 func (c *CheckpointCommitter) Commit(ctx context.Context, position uint64, sequence uint64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+
+	for len(c.pending) >= c.maxPending && sequence != c.frontierLocked()+1 {
+		advanced := c.advanced
+		c.mu.Unlock()
+		select {
+		case <-advanced:
+			c.mu.Lock()
+		case <-ctx.Done():
+			c.mu.Lock()
+			return ctx.Err()
+		}
+	}
 
 	// Record this sequence → position in pending.
 	c.pending[sequence] = position
@@ -102,6 +136,8 @@ func (c *CheckpointCommitter) Commit(ctx context.Context, position uint64, seque
 		// Gap detected or nothing new to advance.
 		return nil
 	}
+	close(c.advanced)
+	c.advanced = make(chan struct{})
 
 	// We advanced — count every event the frontier crossed, then decide whether to
 	// actually write to the store.
@@ -156,12 +192,23 @@ func (c *CheckpointCommitter) storeUncommittedLocked(ctx context.Context) error 
 	return nil
 }
 
+// frontierLocked returns the highest sequence with no gap before it. Must be called with mu held.
+func (c *CheckpointCommitter) frontierLocked() uint64 {
+	if c.hasUncommittedPos {
+		return c.uncommittedSeq
+	}
+	return c.lastCommittedSeq
+}
+
 // flushOnTimer stores the frontier and re-arms the timer, also when there was nothing
 // to store, so positions acknowledged later are still stored within the interval.
+// The write is bounded, and Close cancels it.
 func (c *CheckpointCommitter) flushOnTimer() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = c.storeUncommittedLocked(context.Background())
+	ctx, cancel := context.WithTimeout(c.timerCtx, timerWriteTimeout)
+	defer cancel()
+	_ = c.storeUncommittedLocked(ctx)
 	if !c.closed {
 		c.timer.Reset(c.interval)
 	}
@@ -174,8 +221,9 @@ func (c *CheckpointCommitter) Flush(ctx context.Context) error {
 	return c.storeUncommittedLocked(ctx)
 }
 
-// Close stops the timer and flushes.
+// Close stops the timer, cancels a timer write in progress, and flushes.
 func (c *CheckpointCommitter) Close(ctx context.Context) error {
+	c.cancelTimer()
 	c.mu.Lock()
 	c.closed = true
 	if c.timer != nil {
