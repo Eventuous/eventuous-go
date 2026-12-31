@@ -27,7 +27,7 @@ func ExponentialBackoff(initial, maxDelay time.Duration) BackoffFunc {
 	return func(attempt int) time.Duration {
 		delay := initial
 		for i := 1; i < attempt; i++ {
-			if delay >= maxDelay/2 {
+			if delay > maxDelay/2 {
 				return maxDelay
 			}
 			delay *= 2
@@ -103,7 +103,8 @@ func WithRetry(maxAttempts int, opts ...RetryOption) Middleware {
 	}
 }
 
-// sleepCtx waits for d or until ctx is done, whichever comes first.
+// sleepCtx waits for d or until ctx is done, whichever comes first. It
+// returns ctx.Err() even when the timer fired, as both can be ready at once.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -112,8 +113,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return nil
 	case <-ctx.Done():
-		return ctx.Err()
 	}
+	return ctx.Err()
 }

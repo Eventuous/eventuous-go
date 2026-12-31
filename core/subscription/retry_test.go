@@ -183,6 +183,31 @@ func TestWithRetry_Cancellation(t *testing.T) {
 	}
 }
 
+// TestWithRetry_CancelledWhenTimerFires covers the timer and ctx.Done() being
+// ready at the same time: the handler must not run again.
+func TestWithRetry_CancelledWhenTimerFires(t *testing.T) {
+	for range 200 {
+		ctx, cancel := context.WithCancel(context.Background())
+		backoff := func(int) time.Duration {
+			cancel()
+			return time.Nanosecond
+		}
+
+		var calls atomic.Int32
+		h := subscription.WithRetry(3, subscription.RetryBackoff(backoff))(failingHandler(&calls, errTransient))
+
+		err := h.HandleEvent(ctx, makeMsg("test-1"))
+		cancel()
+
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, errTransient) {
+			t.Fatalf("got error %v, want context.Canceled and the handler error", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("got %d calls, want 1", got)
+		}
+	}
+}
+
 func TestExponentialBackoff(t *testing.T) {
 	backoff := subscription.ExponentialBackoff(100*time.Millisecond, time.Second)
 
@@ -196,6 +221,11 @@ func TestExponentialBackoff(t *testing.T) {
 		{attempt: 4, want: 800 * time.Millisecond},
 		{attempt: 5, want: time.Second},
 		{attempt: 100, want: time.Second},
+	}
+
+	// An odd cap must not swallow an exact doubling below it.
+	if got := subscription.ExponentialBackoff(2, 5)(2); got != 4 {
+		t.Errorf("odd cap: got %v, want 4ns", got)
 	}
 
 	for _, tt := range tests {

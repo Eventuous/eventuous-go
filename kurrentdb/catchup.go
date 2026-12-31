@@ -164,6 +164,11 @@ func (s *CatchUp) Start(ctx context.Context) error {
 		}
 
 		if err := handler.HandleEvent(ctx, consumeCtx); err != nil {
+			// A handler interrupted by cancellation (e.g. during a retry
+			// backoff) is a clean shutdown, same as a dropped subscription.
+			if ctx.Err() != nil {
+				return nil
+			}
 			return fmt.Errorf("kurrentdb: catch-up subscription %q: handler error at position %d: %w", s.id, position, err)
 		}
 

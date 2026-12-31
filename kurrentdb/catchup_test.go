@@ -5,6 +5,7 @@ package kurrentdb_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -269,6 +270,52 @@ func TestCatchUp_Stream_ResumesFromCheckpoint(t *testing.T) {
 	if events[1].Position != 4 {
 		t.Errorf("second event: expected Position 4, got %d", events[1].Position)
 	}
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Errorf("Start returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("Start did not return after context cancellation")
+	}
+}
+
+func TestCatchUp_CancelDuringRetry_StopsCleanly(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	stream := eventuous.NewStreamName("CatchUpRetryTest", uuid.New().String())
+	appendTestEvents(t, s, stream, 1)
+
+	called := make(chan struct{}, 1)
+	failing := subscription.HandlerFunc(func(_ context.Context, _ *subscription.ConsumeContext) error {
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+		return errors.New("transient")
+	})
+
+	sub := kdb.NewCatchUp(client, c, "test-retry-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(failing),
+		kdb.WithMiddleware(subscription.WithRetry(5, subscription.RetryBackoff(subscription.ConstantBackoff(time.Hour)))),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	select {
+	case <-called:
+	case <-time.After(10 * time.Second):
+		t.Fatal("handler was not called")
+	}
+	cancel()
 
 	select {
 	case err := <-errCh:
