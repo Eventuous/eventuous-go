@@ -179,7 +179,7 @@ func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
 	// a Pipe, the first call's context stands for the run.
 	var pipe *Pipe
 	life := ctx
-	if s := settlementFrom(ctx); s != nil {
+	if s := settlementOf(ctx, msg); s != nil {
 		pipe, life = s.pipe, s.ctx
 	}
 

@@ -50,10 +50,12 @@ handled, and the checkpoint stays before any message that was dropped. `Send` do
 handler once its context is cancelled. If the handler panics, `Send` drops the message, so
 `Pipe.Wait` (often deferred on the same goroutine) returns, and lets the panic go on.
 
-The settlement travels in the handler's context, not on the message, so a message that middleware
-builds or copies (even from an earlier delivery) and passes on still belongs to the delivery, and
-only to it: `Defer` finds it there, and ack and nack always get the message the pipe received. A
-settlement whose last worker has ended cannot be joined again.
+The settlement travels in the handler's context, so a message that middleware builds or copies
+(even from an earlier delivery) and passes on still belongs to the delivery, and only to it:
+`Defer` finds it there, and ack and nack always get the message the pipe received. The message
+carries it too, for middleware that replaces the context with one not derived from it; the
+context comes first, and a message's settlement counts only while it is not settled. A settlement
+whose last worker has ended cannot be joined again.
 
 A handler called directly, without a `Pipe` (as in unit tests), has no settlement: `Defer` only
 registers with an enclosing partition's scope, so partition ordering holds there too.

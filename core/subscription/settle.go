@@ -47,8 +47,9 @@ func NewPipe(handler EventHandler) *Pipe {
 func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack NackFunc) {
 	p.pending.Add(1)
 	s := &settlement{pipe: p, msg: msg, ctx: ctx, ack: ack, nack: nack, release: p.pending.Done}
-	// In the handler's context rather than on msg, so a message that middleware builds or
-	// copies and passes on still belongs to this delivery, and only to it.
+	// In the handler's context, so a message that middleware builds or copies and passes on
+	// still belongs to this delivery, and on msg, for middleware that replaces the context.
+	msg.settlement = s
 	ctx = context.WithValue(ctx, settlementKey{}, s)
 	s.workers.Store(1)
 	done := deferPart(ctx, s)
@@ -82,10 +83,11 @@ func (p *Pipe) Wait() {
 // deferred part, and HandleEvent itself, are done. Later calls are ignored.
 //
 // The delivery is found through ctx, so the message may be one that middleware built or
-// copied. Without a Pipe (a handler called directly) the returned function only tells an
-// enclosing WithPartitioning that the part is done.
+// copied, or else through the message, for a context middleware replaced. Without a Pipe
+// (a handler called directly) the returned function only tells an enclosing
+// WithPartitioning that the part is done.
 func (m *ConsumeContext) Defer(ctx context.Context) func(err error) {
-	s := settlementFrom(ctx)
+	s := settlementOf(ctx, m)
 	if s != nil && !s.join() {
 		s = nil // a context kept from a delivery that is already settled
 	}
@@ -119,11 +121,18 @@ func deferPart(ctx context.Context, s *settlement) func(err error) {
 // the pipe received.
 type settlementKey struct{}
 
-// settlementFrom returns the settlement of the delivery a handler call belongs to, or nil
-// without a Pipe.
-func settlementFrom(ctx context.Context) *settlement {
-	s, _ := ctx.Value(settlementKey{}).(*settlement)
-	return s
+// settlementOf returns the settlement of the delivery a handler call belongs to: the one
+// in ctx, or else the one msg carries while it is not settled, or nil without a Pipe.
+//
+// The context comes first: a message copied from an earlier delivery carries that one.
+func settlementOf(ctx context.Context, msg *ConsumeContext) *settlement {
+	if s, ok := ctx.Value(settlementKey{}).(*settlement); ok {
+		return s
+	}
+	if s := msg.settlement; s != nil && s.workers.Load() > 0 {
+		return s
+	}
+	return nil
 }
 
 // handlingScope collects the parts of a message deferred while one worker runs the next
@@ -145,7 +154,7 @@ type scopeKey struct{}
 func handleInScope(ctx context.Context, next EventHandler, msg *ConsumeContext) error {
 	sc := &handlingScope{}
 	err := next.HandleEvent(context.WithValue(ctx, scopeKey{}, sc), msg)
-	if s := settlementFrom(ctx); err != nil && s != nil {
+	if s := settlementOf(ctx, msg); err != nil && s != nil {
 		// Settle the failure now rather than after the deferred parts finish.
 		s.failed(err)
 	}

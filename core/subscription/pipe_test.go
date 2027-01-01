@@ -716,14 +716,16 @@ func TestPipe_NestedPartitionKeys(t *testing.T) {
 	}
 }
 
-// TestPipe_WorkersOutliveHandlerContext verifies that asynchronous workers live as long
-// as the pipe's context, not the narrower context a middleware passed with the first event.
+// TestPipe_WorkersOutliveHandlerContext verifies that a middleware replacing the handler
+// context with one not derived from it keeps the delivery tracked: the event is not
+// acknowledged at hand-off, its failure is settled once, and Wait waits for it. The
+// asynchronous workers also live as long as the pipe's context, not the replaced one.
 func TestPipe_WorkersOutliveHandlerContext(t *testing.T) {
 	firstCtx, cancelFirst := context.WithCancel(context.Background())
 	defer cancelFirst()
 
-	// The first event, which starts the workers, gets a narrower context.
-	narrowing := func(next subscription.EventHandler) subscription.EventHandler {
+	// The first event, which starts the workers, gets an unrelated context.
+	replacing := func(next subscription.EventHandler) subscription.EventHandler {
 		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
 			if msg.Sequence == 1 {
 				ctx = firstCtx
@@ -731,36 +733,58 @@ func TestPipe_WorkersOutliveHandlerContext(t *testing.T) {
 			return next.HandleEvent(ctx, msg)
 		})
 	}
+	release := make(chan struct{})
+	handler := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		if msg.Sequence == 1 {
+			<-release
+			return errors.New("boom")
+		}
+		return nil
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	pipe := subscription.NewPipe(subscription.Chain(noopHandler(), narrowing, subscription.WithConcurrency(1)))
+	pipe := subscription.NewPipe(subscription.Chain(handler, replacing, subscription.WithConcurrency(1)))
 	acks := newSettlements()
 	first := makeMsg("test-1")
 	first.Sequence = 1
 	pipe.Send(ctx, first, acks.ack, acks.nack)
-	acks.waitAcked(t, 1)
+
+	waited := make(chan struct{})
+	go func() {
+		pipe.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+		t.Fatal("Wait returned while the worker still held the event")
+	case <-time.After(20 * time.Millisecond):
+	}
+	if n := acks.ackCount(); n != 0 {
+		t.Fatal("event acknowledged at hand-off")
+	}
+	close(release)
+	select {
+	case <-waited:
+	case <-time.After(time.Second):
+		t.Fatal("Wait blocked after the worker was done")
+	}
+	if errs := acks.nackErrors(); len(errs) != 1 || acks.ackCount() != 0 {
+		t.Fatalf("acks = %d, nacks = %v, want one failure", acks.ackCount(), errs)
+	}
 
 	cancelFirst()
 	time.Sleep(10 * time.Millisecond) // a worker bound to firstCtx would close its queue now
 	second := makeMsg("test-1")
 	second.Sequence = 2
 	pipe.Send(ctx, second, acks.ack, acks.nack)
-
-	deadline := time.After(5 * time.Second)
-	for acks.ackCount()+len(acks.nackErrors()) < 2 {
-		select {
-		case <-acks.signal:
-		case <-deadline:
-			t.Fatal("second message was not settled")
-		}
-	}
+	acks.waitAcked(t, 1)
 	cancel()
 	pipe.Wait()
 
-	if errs := acks.nackErrors(); len(errs) != 0 || acks.ackCount() != 2 {
-		t.Errorf("acks = %d, nacks = %v, want both acknowledged", acks.ackCount(), errs)
+	if errs := acks.nackErrors(); len(errs) != 1 || acks.ackCount() != 1 {
+		t.Errorf("acks = %d, nacks = %v, want the second acknowledged", acks.ackCount(), errs)
 	}
 }
 
