@@ -4,6 +4,8 @@
 package kurrentdb
 
 import (
+	"time"
+
 	"github.com/kurrent-io/KurrentDB-Client-Go/kurrentdb"
 
 	eventuous "github.com/eventuous/eventuous-go/core"
@@ -74,11 +76,26 @@ func WithFilter(filter *kurrentdb.SubscriptionFilter) CatchUpOption {
 // --- Persistent subscription options ---
 
 type persistentConfig struct {
-	stream     *eventuous.StreamName // nil = $all
-	handler    subscription.EventHandler
-	middleware []subscription.Middleware
-	bufferSize uint32
-	filter     *kurrentdb.SubscriptionFilter // for $all only
+	stream          *eventuous.StreamName // nil = $all
+	handler         subscription.EventHandler
+	middleware      []subscription.Middleware
+	bufferSize      uint32
+	filter          *kurrentdb.SubscriptionFilter // for $all only
+	startFrom       kurrentdb.StreamPosition      // for a stream only
+	startFromAll    kurrentdb.AllPosition         // for $all only
+	maxRetryCount   int32
+	messageTimeout  time.Duration
+	failureStrategy FailureStrategy
+}
+
+func defaultPersistentConfig() persistentConfig {
+	defaults := kurrentdb.SubscriptionSettingsDefault()
+	return persistentConfig{
+		startFrom:      kurrentdb.Start{},
+		startFromAll:   kurrentdb.Start{},
+		maxRetryCount:  defaults.MaxRetryCount,
+		messageTimeout: time.Duration(defaults.MessageTimeout) * time.Millisecond,
+	}
 }
 
 // PersistentOption configures a Persistent subscription.
@@ -123,5 +140,52 @@ func PersistentWithBufferSize(size int) PersistentOption {
 func PersistentWithFilter(filter *kurrentdb.SubscriptionFilter) PersistentOption {
 	return func(c *persistentConfig) {
 		c.filter = filter
+	}
+}
+
+// PersistentWithStartFrom sets where a new stream subscription group starts
+// reading. Default: the start of the stream. It applies only when the group is
+// created; an existing group keeps its settings.
+func PersistentWithStartFrom(pos kurrentdb.StreamPosition) PersistentOption {
+	return func(c *persistentConfig) {
+		c.startFrom = pos
+	}
+}
+
+// PersistentWithStartFromAll sets where a new $all subscription group starts
+// reading. Default: the start of $all. It applies only when the group is
+// created; an existing group keeps its settings.
+func PersistentWithStartFromAll(pos kurrentdb.AllPosition) PersistentOption {
+	return func(c *persistentConfig) {
+		c.startFromAll = pos
+	}
+}
+
+// PersistentWithMaxRetryCount sets how many times the server retries an event
+// before it parks it. Default: 10. It applies only when the group is created;
+// an existing group keeps its own limit.
+func PersistentWithMaxRetryCount(count int32) PersistentOption {
+	return func(c *persistentConfig) {
+		c.maxRetryCount = count
+	}
+}
+
+// PersistentWithMessageTimeout sets how long the server waits for an ack or
+// nack before it retries an event. Default: 30 seconds. Zero disables the
+// timeout; a timeout below one millisecond is rejected by Start. It applies
+// only when the group is created.
+func PersistentWithMessageTimeout(timeout time.Duration) PersistentOption {
+	return func(c *persistentConfig) {
+		c.messageTimeout = timeout
+	}
+}
+
+// PersistentWithFailureStrategy sets what happens to an event that the handler
+// fails to process or that cannot be decoded. Default: RetryThenPark with the
+// max retry count when the subscription creates the group; for an existing
+// group, retry, and the server parks the event when the group's retries run out.
+func PersistentWithFailureStrategy(strategy FailureStrategy) PersistentOption {
+	return func(c *persistentConfig) {
+		c.failureStrategy = strategy
 	}
 }
