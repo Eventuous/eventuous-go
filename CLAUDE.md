@@ -101,7 +101,7 @@ Subscriptions send messages through `subscription.Pipe`, which settles each one 
 - **Package name**: the root package is `eventuous` (import as `eventuous "github.com/eventuous/eventuous-go/core"`)
 - **Stream naming**: `{Category}-{ID}` via `eventuous.NewStreamName(category, id)`
 - **Type mapping**: events must be explicitly registered in `codec.TypeMap` — `codec.Register[MyEvent](tm, "MyEvent")`
-- **Errors**: sentinel errors with `errors.Is()` — `ErrStreamNotFound`, `ErrOptimisticConcurrency`, `ErrHandlerNotFound`
+- **Errors**: sentinel errors with `errors.Is()` — `ErrStreamNotFound`, `ErrStreamExists`, `ErrOptimisticConcurrency`, `ErrHandlerNotFound`
 - **Context**: all I/O functions take `context.Context` as first parameter
 - **No DI container**: explicit wiring, functional options for configuration
 

@@ -4,10 +4,14 @@
 package codec
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
 )
+
+// ErrTypeNotRegistered is returned when an event type name has no registered Go type.
+var ErrTypeNotRegistered = errors.New("codec: type is not registered")
 
 // TypeMap holds bidirectional type <-> name mappings for event serialization.
 // It is safe for concurrent use.
@@ -93,7 +97,7 @@ func (tm *TypeMap) NewInstance(name string) (any, error) {
 	tm.mu.RUnlock()
 
 	if !ok {
-		return nil, fmt.Errorf("codec: name %q is not registered", name)
+		return nil, fmt.Errorf("%w: name %q", ErrTypeNotRegistered, name)
 	}
 	// reflect.New(t) returns a Value of type *T; .Interface() boxes it as any.
 	return reflect.New(t).Interface(), nil

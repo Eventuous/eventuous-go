@@ -123,7 +123,7 @@ func (svc *AggregateService[S]) Handle(ctx context.Context, command any) (*Resul
 	opts := commandAppendOptions(h.amend, command, svc.options.append)
 	appendResult, err := store.StoreAggregate(ctx, svc.writer, stream, agg, opts...)
 	if err != nil {
-		return nil, err
+		return nil, appendError(h.expected, aggregate.ErrAggregateExists, err)
 	}
 
 	// Step 9: Build typed changes and return result.

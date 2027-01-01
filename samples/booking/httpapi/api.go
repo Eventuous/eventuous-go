@@ -187,7 +187,8 @@ func writeCommandError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, eventuous.ErrStreamNotFound):
 		writeError(w, http.StatusNotFound, err)
-	case errors.Is(err, eventuous.ErrOptimisticConcurrency):
+	case errors.Is(err, eventuous.ErrStreamExists),
+		errors.Is(err, eventuous.ErrOptimisticConcurrency):
 		writeError(w, http.StatusConflict, err)
 	case errors.Is(err, eventuous.ErrHandlerNotFound):
 		writeError(w, http.StatusBadRequest, err)

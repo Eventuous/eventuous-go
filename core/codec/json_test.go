@@ -5,6 +5,7 @@ package codec_test
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/eventuous/eventuous-go/core/codec"
@@ -125,6 +126,9 @@ func TestJSONCodec_Decode_UnknownType(t *testing.T) {
 	_, err := c.Decode([]byte(`{}`), "UnknownEvent")
 	if err == nil {
 		t.Fatal("expected error for unknown type name, got nil")
+	}
+	if !errors.Is(err, codec.ErrTypeNotRegistered) {
+		t.Errorf("expected ErrTypeNotRegistered, got %v", err)
 	}
 }
 
