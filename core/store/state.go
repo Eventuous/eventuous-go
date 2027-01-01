@@ -20,7 +20,7 @@ import (
 //   - IsNew: stream must NOT exist. Returns zero state, nil events,
 //     VersionNoStream. If stream exists, returns ErrStreamExists.
 //   - IsExisting: stream MUST exist. Returns folded state, events,
-//     version = len(events)-1. If not found, returns ErrStreamNotFound.
+//     version = position of the last event read. If not found, returns ErrStreamNotFound.
 //   - IsAny: if stream exists, returns folded state; if not, returns zero
 //     state with VersionNoStream.
 func LoadState[S any](
@@ -70,6 +70,8 @@ func LoadState[S any](
 		return state, nil, eventuous.VersionNoStream, nil
 	}
 
-	version = eventuous.ExpectedVersion(len(payloads) - 1)
+	// Use the last event's position, not the event count: the stream may not
+	// start at 0 after truncation, max count or max age.
+	version = eventuous.ExpectedVersion(raw[len(raw)-1].Position)
 	return state, payloads, version, nil
 }
