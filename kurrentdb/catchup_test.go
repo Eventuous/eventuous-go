@@ -491,7 +491,8 @@ func TestCatchUp_TimerCheckpointError_Stops(t *testing.T) {
 }
 
 // TestCatchUp_FailureBeatsLateCancel checks that Start returns a handler failure that
-// stopped the run even when the caller cancels right after it.
+// stopped the run even when the caller cancels right after it, also when the failure
+// wraps a cancellation of its own.
 func TestCatchUp_FailureBeatsLateCancel(t *testing.T) {
 	client := setupClient(t)
 	c := testdomain.NewCodec()
@@ -502,7 +503,7 @@ func TestCatchUp_FailureBeatsLateCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	wantErr := errors.New("projection failed")
+	wantErr := fmt.Errorf("projection failed: %w", context.Canceled)
 	failing := subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
 		done := msg.Defer(ctx)
 		done(wantErr)
@@ -569,5 +570,45 @@ func TestCatchUp_CheckpointIgnoresHandlerChanges(t *testing.T) {
 	cp, _ := cpStore.GetCheckpoint(context.Background(), "test-mutate-sub")
 	if cp.Position == nil || *cp.Position != 2 {
 		t.Fatalf("checkpoint = %v, want 2", cp.Position)
+	}
+}
+
+// TestCatchUp_NackReportsReceivedPosition checks that a handler failure reports the
+// position the subscription received, not one middleware wrote into the message.
+func TestCatchUp_NackReportsReceivedPosition(t *testing.T) {
+	client := setupClient(t)
+	c := testdomain.NewCodec()
+	s := kdb.NewStore(client, c)
+
+	stream := eventuous.NewStreamName("CatchUpNackPosition", uuid.New().String())
+	appendTestEvents(t, s, stream, 1)
+
+	wantErr := errors.New("projection failed")
+	rewrite := func(next subscription.EventHandler) subscription.EventHandler {
+		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+			msg.Position += 1000
+			return next.HandleEvent(ctx, msg)
+		})
+	}
+	sub := kdb.NewCatchUp(client, c, "test-nack-position-sub",
+		kdb.FromStream(stream),
+		kdb.WithHandler(subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
+			return wantErr
+		})),
+		kdb.WithMiddleware(rewrite),
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- sub.Start(ctx) }()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, wantErr) || !strings.Contains(err.Error(), "at position 0:") {
+			t.Fatalf("Start returned %v, want the handler error at position 0", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return")
 	}
 }

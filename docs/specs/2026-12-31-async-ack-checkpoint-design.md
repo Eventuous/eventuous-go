@@ -50,6 +50,10 @@ handled, and the checkpoint stays before any message that was dropped. `Send` do
 handler once its context is cancelled. If the handler panics, `Send` drops the message, so
 `Pipe.Wait` (often deferred on the same goroutine) returns, and lets the panic go on.
 
+The settlement is attached to the message and also travels in the handler's context, so a message
+that middleware builds and passes on still belongs to the delivery: `Defer` finds it there, and ack
+and nack always get the message the pipe received.
+
 A `ConsumeContext` that never went through a `Pipe` (a handler called directly, as in unit tests)
 has no settlement: `Defer` returns a no-op.
 
@@ -65,12 +69,14 @@ bounded channel and N goroutines.
 `HandleEvent` calls `msg.Defer(ctx)`, queues the message and returns `nil`. When the buffer is full it
 blocks, which is the back-pressure on the receive loop. Workers and their queue belong to one
 subscription run: they start on the run's first message and stop when the context given to
-`Pipe.Send` (the run context) is cancelled, not the context of a single handler call, which a
+`Pipe.Send` (the run context, the same for every message of a run) is cancelled, not the context of a single handler call, which a
 middleware may have narrowed or detached. A blocked sender and the workers watch the run context
 as well as the call's. On cancellation the queue is closed under a lock that producers hold while
 sending, and workers drain it, ending every queued message with the context error without calling
-the handler. That is what lets `Pipe.Wait` return. A handler chain built once can be started again:
-the next run gets new workers.
+the handler. That is what lets `Pipe.Wait` return. A run is identified by its `Pipe`, so a handler
+chain built once can be started again, with new workers for the next run, and shared by pipes
+running at the same time. Called directly, without a pipe, the middleware keeps one run, which
+lasts as long as the context of the call that started it.
 
 Middleware placed before an asynchronous one sees `HandleEvent` return at hand-off, so logging and
 tracing belong after it in `Chain` (inside). Middleware placed after it runs on the worker.
@@ -104,7 +110,10 @@ Batching defaults to the .NET ones (100 positions or 5 s), configurable with
 `WithCheckpointCommit(batchSize, interval)`.
 
 Failure keeps today's catch-up behaviour: the nack cancels the run with the handler error as its
-cause and `Start` returns it, also when the caller cancels after the failure stopped the run. The receive loop checks the run context before dispatching each event, because
+cause and `Start` returns it, also when the caller cancels after the failure stopped the run
+(internal causes are wrapped in a private type, so they are told apart from the caller's
+cancellation whatever they wrap). The nack reports the position captured at receive, like the ack.
+The receive loop checks the run context before dispatching each event, because
 the client can still return buffered events after cancellation. (A configurable failure strategy is out of scope.)
 
 Shutdown, whatever ended the loop: cancel the run context, `pipe.Wait()`, then `committer.Close`

@@ -149,11 +149,12 @@ type asyncWorker struct {
 	unordered   bool // events reach next out of receive order
 
 	mu   sync.Mutex
-	runs map[context.Context]*workerRun // keyed by the run's context
+	runs map[*Pipe]*workerRun // keyed by the pipe of the run; nil for direct calls
 }
 
 // workerRun is the goroutines and queue of an asyncWorker for one subscription run.
 type workerRun struct {
+	pipe  *Pipe
 	life  context.Context
 	queue chan asyncWork
 
@@ -168,57 +169,64 @@ func newAsyncWorker(next EventHandler, concurrency, buffer int) *asyncWorker {
 		next:        next,
 		concurrency: concurrency,
 		buffer:      buffer,
-		runs:        make(map[context.Context]*workerRun),
+		runs:        make(map[*Pipe]*workerRun),
 	}
 }
 
 // send queues msg and returns. It blocks while the queue is full.
 func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
-	// Workers live as long as the subscription run, not a handler call's context.
+	// Workers live as long as the subscription run, not a handler call's context. Without
+	// a Pipe, the first call's context stands for the run.
+	var pipe *Pipe
 	life := ctx
-	if msg.settlement != nil {
-		life = msg.settlement.ctx
+	if s := settlementOf(ctx, msg); s != nil {
+		pipe, life = s.pipe, s.ctx
 	}
 
 	// Before queueing, as a worker can be done with the message before the send returns.
 	done := msg.Defer(ctx)
-	if err := stopErr(ctx, life); err != nil {
-		done(err)
-		return err
-	}
 
-	r := w.runFor(life)
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	if r.closed {
-		err := stopErr(ctx, life)
-		if err == nil {
-			err = context.Canceled
+	for {
+		if err := stopErr(ctx, life); err != nil {
+			done(err)
+			return err
 		}
-		done(err)
+		r := w.runFor(pipe, life)
+		r.mu.RLock()
+		if r.closed {
+			// Its run ended and it left the map: the next one starts a new run.
+			r.mu.RUnlock()
+			continue
+		}
+		err := r.enqueue(ctx, asyncWork{ctx: ctx, msg: msg, done: done})
+		r.mu.RUnlock()
 		return err
 	}
+}
+
+// enqueue queues work, or ends it if the call or the run ends first. Call it holding
+// r.mu for reading, with r open.
+func (r *workerRun) enqueue(ctx context.Context, work asyncWork) error {
 	select {
-	case r.queue <- asyncWork{ctx: ctx, msg: msg, done: done}:
+	case r.queue <- work:
 		return nil
 	case <-ctx.Done():
-	case <-life.Done():
+	case <-r.life.Done():
 	}
-	err := stopErr(ctx, life)
-	done(err)
+	err := stopErr(ctx, r.life)
+	work.done(err)
 	return err
 }
 
-// runFor returns the run for life, starting its goroutines on first use.
-func (w *asyncWorker) runFor(life context.Context) *workerRun {
+// runFor returns the run of pipe, starting one that lasts as long as life if there is none.
+func (w *asyncWorker) runFor(pipe *Pipe, life context.Context) *workerRun {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if r, ok := w.runs[life]; ok {
+	if r, ok := w.runs[pipe]; ok {
 		return r
 	}
-	r := &workerRun{life: life, queue: make(chan asyncWork, w.buffer)}
-	w.runs[life] = r
+	r := &workerRun{pipe: pipe, life: life, queue: make(chan asyncWork, w.buffer)}
+	w.runs[pipe] = r
 	w.start(r)
 	return r
 }
@@ -248,14 +256,15 @@ func (w *asyncWorker) start(r *workerRun) {
 	}
 	go func() {
 		<-r.life.Done()
+		// Out of the map first, so a sender that finds it closed starts a new run.
+		w.mu.Lock()
+		delete(w.runs, r.pipe)
+		w.mu.Unlock()
+
 		r.mu.Lock()
 		r.closed = true
 		close(r.queue)
 		r.mu.Unlock()
-
-		w.mu.Lock()
-		delete(w.runs, r.life)
-		w.mu.Unlock()
 	}()
 }
 

@@ -37,12 +37,19 @@ func NewPipe(handler EventHandler) *Pipe {
 // nack as soon as one of them fails. A message whose handling ends with the cancellation
 // of ctx is neither acknowledged nor failed, so it is delivered again next time; one that
 // a worker still completes successfully is acknowledged. Send does not call the handler
-// once ctx is cancelled. Either callback may be nil.
+// once ctx is cancelled. Either callback may be nil, and both receive msg, also when
+// middleware passed another message on.
+//
+// ctx is the subscription run's context: pass the same one to every Send of a run.
+// Asynchronous middleware runs its workers until it is cancelled.
 //
 // If the handler panics, the message is dropped and the panic goes on.
 func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack NackFunc) {
 	p.pending.Add(1)
-	msg.settlement = &settlement{ctx: ctx, ack: ack, nack: nack, release: p.pending.Done}
+	s := &settlement{pipe: p, msg: msg, ctx: ctx, ack: ack, nack: nack, release: p.pending.Done}
+	msg.settlement = s
+	// Also in the context, for middleware that passes on a message it built.
+	ctx = context.WithValue(ctx, settlementKey{}, s)
 	done := msg.Defer(ctx)
 	if err := ctx.Err(); err != nil {
 		done(err)
@@ -53,7 +60,7 @@ func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack 
 	defer func() {
 		if !returned {
 			// Release Wait, which the panicking goroutine may be deferring, without settling.
-			msg.settlement.settled.Store(true)
+			s.settled.Store(true)
 			done(nil)
 		}
 	}()
@@ -75,7 +82,7 @@ func (p *Pipe) Wait() {
 //
 // Without a Pipe (a handler called directly) Defer returns a function that does nothing.
 func (m *ConsumeContext) Defer(ctx context.Context) func(err error) {
-	s := m.settlement
+	s := settlementOf(ctx, m)
 	if s == nil {
 		return func(error) {}
 	}
@@ -87,12 +94,26 @@ func (m *ConsumeContext) Defer(ctx context.Context) func(err error) {
 	var once sync.Once
 	return func(err error) {
 		once.Do(func() {
-			s.end(m, err)
+			s.end(err)
 			if sc != nil {
 				sc.pending.Done()
 			}
 		})
 	}
+}
+
+// settlementKey carries, in the context of a handler call, the settlement of the message
+// the pipe received.
+type settlementKey struct{}
+
+// settlementOf returns the settlement msg belongs to: its own, or, for a message
+// middleware built and passed on, the one in ctx. It is nil without a Pipe.
+func settlementOf(ctx context.Context, msg *ConsumeContext) *settlement {
+	if msg.settlement != nil {
+		return msg.settlement
+	}
+	s, _ := ctx.Value(settlementKey{}).(*settlement)
+	return s
 }
 
 // handlingScope collects the parts of a message deferred while one worker runs the next
@@ -114,9 +135,9 @@ type scopeKey struct{}
 func handleInScope(ctx context.Context, next EventHandler, msg *ConsumeContext) error {
 	sc := &handlingScope{}
 	err := next.HandleEvent(context.WithValue(ctx, scopeKey{}, sc), msg)
-	if err != nil && msg.settlement != nil {
+	if s := settlementOf(ctx, msg); err != nil && s != nil {
 		// Settle the failure now rather than after the deferred parts finish.
-		msg.settlement.failed(msg, err)
+		s.failed(err)
 	}
 	sc.pending.Wait()
 	return err
@@ -124,6 +145,8 @@ func handleInScope(ctx context.Context, next EventHandler, msg *ConsumeContext) 
 
 // settlement tracks the workers handling one message, after AsyncConsumeContext in .NET Eventuous.
 type settlement struct {
+	pipe    *Pipe
+	msg     *ConsumeContext // as the pipe received it
 	ctx     context.Context
 	ack     AckFunc
 	nack    NackFunc
@@ -133,10 +156,10 @@ type settlement struct {
 	settled atomic.Bool
 }
 
-// end records that one worker is done with msg.
-func (s *settlement) end(msg *ConsumeContext, err error) {
+// end records that one worker is done with the message.
+func (s *settlement) end(err error) {
 	if err != nil {
-		s.failed(msg, err)
+		s.failed(err)
 	}
 
 	if s.workers.Add(-1) != 0 {
@@ -147,19 +170,19 @@ func (s *settlement) end(msg *ConsumeContext, err error) {
 	if !s.trySettle() || s.ack == nil {
 		return
 	}
-	if ackErr := s.ack(s.ctx, msg); ackErr != nil && !s.stopping(ackErr) {
-		s.fail(msg, ackErr)
+	if ackErr := s.ack(s.ctx, s.msg); ackErr != nil && !s.stopping(ackErr) {
+		s.fail(ackErr)
 	}
 }
 
-// failed records that handling msg ended with err.
-func (s *settlement) failed(msg *ConsumeContext, err error) {
+// failed records that handling the message ended with err.
+func (s *settlement) failed(err error) {
 	if s.stopping(err) {
 		// Never decided: don't ack, so it is delivered again.
 		s.settled.Store(true)
 	} else if s.trySettle() {
 		// A failure is final, no need to wait for the other workers.
-		s.fail(msg, err)
+		s.fail(err)
 	}
 }
 
@@ -167,9 +190,9 @@ func (s *settlement) trySettle() bool {
 	return s.settled.CompareAndSwap(false, true)
 }
 
-func (s *settlement) fail(msg *ConsumeContext, err error) {
+func (s *settlement) fail(err error) {
 	if s.nack != nil {
-		s.nack(s.ctx, msg, err)
+		s.nack(s.ctx, s.msg, err)
 	}
 }
 

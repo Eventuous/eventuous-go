@@ -489,8 +489,9 @@ func TestCommitter_NoTimerWriteAfterClose(t *testing.T) {
 	}
 }
 
-// ctxStore records the contexts it is called with and waits for each to end before
-// returning its error.
+// ctxStore records the contexts of writes that carry a tenant and waits for each to end
+// before returning its error. Other writes, such as a Commit that finds the interval
+// already elapsed, succeed at once.
 type ctxStore struct {
 	calls chan context.Context
 }
@@ -500,6 +501,9 @@ func (s *ctxStore) GetCheckpoint(context.Context, string) (subscription.Checkpoi
 }
 
 func (s *ctxStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
+	if ctx.Value(tenantKey{}) == nil {
+		return nil
+	}
 	s.calls <- ctx
 	<-ctx.Done()
 	return ctx.Err()
@@ -541,7 +545,6 @@ func TestCommitter_TimerContext(t *testing.T) {
 	// The lock is free again once the cancelled write returns.
 	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancelFlush()
-	go func() { <-store.calls }()
 	_ = committer.Close(flushCtx)
 	if n := reported.Load(); n != 0 {
 		t.Fatalf("reported %d errors for a cancelled timer write", n)

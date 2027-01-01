@@ -6,7 +6,6 @@ package kurrentdb
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -95,10 +94,12 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 	}
 	defer sub.Close()
 
-	ack, nack := s.settlement(stop)
+	// fail stops the run with err as its cause, marked so it is told apart from the
+	// caller's cancellation.
+	fail := func(err error) { stop(&runFailure{err: err}) }
 	var committer *subscription.CheckpointCommitter
 	storeFailed := func(err error) {
-		stop(fmt.Errorf("kurrentdb: catch-up subscription %q: store checkpoint: %w", s.id, err))
+		fail(fmt.Errorf("kurrentdb: catch-up subscription %q: store checkpoint: %w", s.id, err))
 	}
 	if s.config.checkpointStore != nil {
 		committer = subscription.NewCheckpointCommitter(
@@ -107,8 +108,13 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 			subscription.TimerContext(runCtx),
 		)
 	}
-	// commitAt acknowledges into the committer with the coordinates the receive loop
-	// assigned, which handlers cannot change.
+	// Acks and nacks use the coordinates the receive loop assigned, which handlers cannot
+	// change. A failed event stops the run with the handler error.
+	nackAt := func(position uint64) subscription.NackFunc {
+		return func(_ context.Context, _ *subscription.ConsumeContext, err error) {
+			fail(fmt.Errorf("kurrentdb: catch-up subscription %q: handler error at position %d: %w", s.id, position, err))
+		}
+	}
 	commitAt := func(position, sequence uint64) subscription.AckFunc {
 		return func(ctx context.Context, _ *subscription.ConsumeContext) error {
 			err := committer.Commit(ctx, position, sequence)
@@ -151,12 +157,15 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 		// the run is cancelled.
 		if runCtx.Err() != nil || event.SubscriptionDropped != nil {
 			// A failure stopped the run, unless the caller's cancellation got there first.
-			if cause := s.failure(ctx, runCtx); cause != nil && (cause != context.Canceled || event.SubscriptionDropped == nil) {
-				return cause
+			if err := failure(runCtx); err != nil {
+				return err
 			}
 			// If context was cancelled, treat as clean shutdown.
 			if ctx.Err() != nil {
 				return nil
+			}
+			if event.SubscriptionDropped == nil {
+				return context.Cause(runCtx)
 			}
 			return fmt.Errorf("kurrentdb: catch-up subscription %q: dropped: %w", s.id, event.SubscriptionDropped.Error)
 		}
@@ -226,39 +235,31 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 			SubscriptionID: s.id,
 		}
 
-		eventAck := ack
+		var ack subscription.AckFunc
 		if committer != nil {
 			// Back-pressure: don't take more events while too many wait behind a gap.
 			if err := committer.WaitForCapacity(runCtx, seq); err != nil {
 				continue // the run is stopping; the next Recv returns
 			}
-			eventAck = commitAt(s.checkpointPosition(consumeCtx), seq)
+			ack = commitAt(s.checkpointPosition(consumeCtx), seq)
 		}
-		pipe.Send(runCtx, consumeCtx, eventAck, nack)
+		pipe.Send(runCtx, consumeCtx, ack, nackAt(position))
 	}
 }
 
-// settlement returns the ack and nack used without a checkpoint store. A failed event
-// stops the run with the handler error.
-func (s *CatchUp) settlement(stop context.CancelCauseFunc) (subscription.AckFunc, subscription.NackFunc) {
-	ack := func(context.Context, *subscription.ConsumeContext) error { return nil }
-	nack := func(_ context.Context, msg *subscription.ConsumeContext, err error) {
-		stop(fmt.Errorf("kurrentdb: catch-up subscription %q: handler error at position %d: %w", s.id, msg.Position, err))
-	}
-	return ack, nack
-}
+// runFailure is the cause of a run that a failure stopped.
+type runFailure struct{ err error }
 
-// failure returns the cause that stopped the run, or nil if the run is still going or the
-// caller's cancellation stopped it before anything failed.
-func (s *CatchUp) failure(ctx, runCtx context.Context) error {
-	if runCtx.Err() == nil {
-		return nil
+func (f *runFailure) Error() string { return f.err.Error() }
+func (f *runFailure) Unwrap() error { return f.err }
+
+// failure returns the error that stopped the run, or nil if the run is still going or
+// the caller's cancellation stopped it before anything failed.
+func failure(runCtx context.Context) error {
+	if f, ok := context.Cause(runCtx).(*runFailure); ok {
+		return f.err
 	}
-	cause := context.Cause(runCtx)
-	if ctx.Err() != nil && errors.Is(cause, context.Cause(ctx)) {
-		return nil
-	}
-	return cause
+	return nil
 }
 
 // checkpointPosition is the position stored for a handled event: the event number for
