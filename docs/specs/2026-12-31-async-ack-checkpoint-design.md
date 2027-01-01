@@ -54,8 +54,16 @@ The settlement travels in the handler's context, so a message that middleware bu
 (even from an earlier delivery) and passes on still belongs to the delivery, and only to it:
 `Defer` finds it there, and ack and nack always get the message the pipe received. The message
 carries it too, for middleware that replaces the context with one not derived from it; the
-context comes first, and a message's settlement counts only while it is not settled. A settlement
-whose last worker has ended cannot be joined again.
+context comes first, and either counts only while it is not settled (a context kept from an earlier
+delivery carries a settled one). A settlement whose last worker has ended cannot be joined again.
+An asynchronous worker puts the settlement it resolved back into the context it passes on.
+
+Middleware is expected to pass on a context derived from the one it received, as with `net/http`.
+One that replaces it with an unrelated context still gets every event acknowledged or failed
+correctly, through the message, but the partition scope and the unordered mark are lost with the
+context: `WithPartitioning` before the replacement no longer waits for hand-offs after it, and one
+after it cannot reject the composition. Recovering them would need per-message mutable state, the
+race the context-borne scope was introduced to avoid.
 
 A handler called directly, without a `Pipe` (as in unit tests), has no settlement: `Defer` only
 registers with an enclosing partition's scope, so partition ordering holds there too.

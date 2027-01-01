@@ -1191,3 +1191,86 @@ func TestPipe_UncomparableContext(t *testing.T) {
 	cancel()
 	pipe.Wait()
 }
+
+// TestPipe_ReplacedContextStaysTracked verifies that the delivery stays tracked when
+// middleware passes on a context kept from an earlier delivery, and across a second
+// hand-off after middleware replaced first the context and then the message: a blocked,
+// failing handler is not acknowledged at hand-off and is failed once.
+func TestPipe_ReplacedContextStaysTracked(t *testing.T) {
+	replaceMessage := func(next subscription.EventHandler) subscription.EventHandler {
+		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+			return next.HandleEvent(ctx, &subscription.ConsumeContext{Sequence: msg.Sequence})
+		})
+	}
+
+	tests := []struct {
+		name  string
+		chain func(h subscription.EventHandler) subscription.EventHandler
+	}{
+		{"context of an earlier delivery", func(h subscription.EventHandler) subscription.EventHandler {
+			var saved context.Context
+			keep := func(next subscription.EventHandler) subscription.EventHandler {
+				return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+					if saved == nil {
+						saved = ctx
+					} else {
+						ctx = saved
+					}
+					return next.HandleEvent(ctx, msg)
+				})
+			}
+			return subscription.Chain(h, keep, subscription.WithConcurrency(1))
+		}},
+		{"unrelated context, then a new message", func(h subscription.EventHandler) subscription.EventHandler {
+			unrelated := func(next subscription.EventHandler) subscription.EventHandler {
+				return subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+					return next.HandleEvent(context.Background(), msg)
+				})
+			}
+			return subscription.Chain(h,
+				unrelated, subscription.WithConcurrency(1),
+				replaceMessage, subscription.WithConcurrency(1),
+			)
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			handler := tt.chain(subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+				if msg.Sequence == 1 {
+					return nil
+				}
+				<-release
+				return errors.New("boom")
+			}))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			pipe := subscription.NewPipe(handler)
+			acks := newSettlements()
+			pipe.Send(ctx, &subscription.ConsumeContext{Sequence: 1}, acks.ack, acks.nack)
+			acks.waitAcked(t, 1)
+
+			pipe.Send(ctx, &subscription.ConsumeContext{Sequence: 2}, acks.ack, acks.nack)
+			time.Sleep(20 * time.Millisecond) // a hand-off that lost the delivery acks now
+			if n := acks.ackCount(); n != 1 {
+				t.Fatalf("acks = %d while the worker still held the second event, want 1", n)
+			}
+			close(release)
+			deadline := time.After(time.Second)
+			for len(acks.nackErrors()) == 0 {
+				select {
+				case <-acks.signal:
+				case <-deadline:
+					t.Fatal("second event not failed")
+				}
+			}
+			cancel()
+			pipe.Wait()
+			if errs := acks.nackErrors(); len(errs) != 1 || acks.ackCount() != 1 {
+				t.Fatalf("acks = %v, nacks = %v, want the first acknowledged and the second failed", acks.ackOrder(), errs)
+			}
+		})
+	}
+}

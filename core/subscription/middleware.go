@@ -12,6 +12,12 @@ import (
 )
 
 // Middleware wraps a handler with additional behavior.
+//
+// Middleware passes on a context derived from the one it received, as with net/http: the
+// pipe and WithPartitioning keep their state for the event in it. If the context is
+// replaced with an unrelated one, the event is still acknowledged or failed correctly, but
+// WithPartitioning before the replacement no longer waits for hand-offs after it, and
+// WithPartitioning after it cannot tell that order was lost before it.
 type Middleware func(EventHandler) EventHandler
 
 // Chain applies middleware in order: first middleware is outermost.
@@ -181,6 +187,8 @@ func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
 	life := ctx
 	if s := settlementOf(ctx, msg); s != nil {
 		pipe, life = s.pipe, s.ctx
+		// Found through msg or past a stale value: hand the delivery on in the context.
+		ctx = withSettlement(ctx, s)
 	}
 
 	// Before queueing, as a worker can be done with the message before the send returns.

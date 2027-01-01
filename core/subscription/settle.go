@@ -122,17 +122,26 @@ func deferPart(ctx context.Context, s *settlement) func(err error) {
 type settlementKey struct{}
 
 // settlementOf returns the settlement of the delivery a handler call belongs to: the one
-// in ctx, or else the one msg carries while it is not settled, or nil without a Pipe.
+// in ctx, or else the one msg carries, whichever is not settled yet, or nil without a Pipe.
 //
-// The context comes first: a message copied from an earlier delivery carries that one.
+// The context comes first: a message copied from an earlier delivery carries that one. A
+// settled one in ctx is a context kept from an earlier delivery.
 func settlementOf(ctx context.Context, msg *ConsumeContext) *settlement {
-	if s, ok := ctx.Value(settlementKey{}).(*settlement); ok {
+	if s, ok := ctx.Value(settlementKey{}).(*settlement); ok && s.live() {
 		return s
 	}
-	if s := msg.settlement; s != nil && s.workers.Load() > 0 {
+	if s := msg.settlement; s != nil && s.live() {
 		return s
 	}
 	return nil
+}
+
+// withSettlement returns ctx carrying s, so handlers after a hand-off find it there.
+func withSettlement(ctx context.Context, s *settlement) context.Context {
+	if cur, _ := ctx.Value(settlementKey{}).(*settlement); cur == s {
+		return ctx
+	}
+	return context.WithValue(ctx, settlementKey{}, s)
 }
 
 // handlingScope collects the parts of a message deferred while one worker runs the next
@@ -203,6 +212,11 @@ func (s *settlement) failed(err error) {
 		// A failure is final, no need to wait for the other workers.
 		s.fail(err)
 	}
+}
+
+// live reports whether some worker still handles the message.
+func (s *settlement) live() bool {
+	return s.workers.Load() > 0
 }
 
 // join adds a worker, unless the last one has already ended.
