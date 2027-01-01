@@ -13,11 +13,14 @@ import (
 
 // Middleware wraps a handler with additional behavior.
 //
-// Middleware passes on a context derived from the one it received, as with net/http: the
-// pipe and WithPartitioning keep their state for the event in it. If the context is
-// replaced with an unrelated one, the event is still acknowledged or failed correctly, but
-// WithPartitioning before the replacement no longer waits for hand-offs after it, and
-// WithPartitioning after it cannot tell that order was lost before it.
+// Middleware must pass on a context derived from the one it received for the event, as
+// with net/http: the pipe and WithPartitioning keep their state for the event in it, and
+// only then are settlement and ordering guaranteed. As a fallback, an event passed on with
+// a context that carries no other delivery still in progress (one not derived from a
+// handler context, or kept from a delivery already settled) is still acknowledged or
+// failed correctly, through the message, as long as the message is the one the pipe
+// received. Even then, WithPartitioning before the replacement no longer waits for
+// hand-offs after it, and WithPartitioning after it cannot tell that order was lost.
 type Middleware func(EventHandler) EventHandler
 
 // Chain applies middleware in order: first middleware is outermost.

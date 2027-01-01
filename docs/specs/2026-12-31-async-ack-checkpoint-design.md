@@ -58,10 +58,12 @@ context comes first, and either counts only while it is not settled (a context k
 delivery carries a settled one). A settlement whose last worker has ended cannot be joined again.
 An asynchronous worker puts the settlement it resolved back into the context it passes on.
 
-Middleware is expected to pass on a context derived from the one it received, as with `net/http`.
-One that replaces it with an unrelated context still gets every event acknowledged or failed
-correctly, through the message, but the partition scope and the unordered mark are lost with the
-context: `WithPartitioning` before the replacement no longer waits for hand-offs after it, and one
+Middleware must pass on a context derived from the one it received for the event, as with
+`net/http`; only then are settlement and ordering guaranteed. The message fallback covers a
+context that carries no other delivery still in progress (one not derived from a handler context,
+or kept from a delivery already settled), when the message is the one the pipe received. A context
+kept from another delivery still in progress would settle the wrong one. Even with the fallback,
+the partition scope and the unordered mark are lost with the context: `WithPartitioning` before the replacement no longer waits for hand-offs after it, and one
 after it cannot reject the composition. Recovering them would need per-message mutable state, the
 race the context-borne scope was introduced to avoid.
 
