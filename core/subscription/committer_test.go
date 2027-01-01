@@ -341,6 +341,48 @@ func TestCommitter_WaitForCapacity(t *testing.T) {
 	}
 }
 
+// heldStore blocks every write until release is closed, and signals when one starts.
+type heldStore struct {
+	*memCheckpointStore
+	writing chan struct{}
+	release chan struct{}
+}
+
+func (s *heldStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
+	s.writing <- struct{}{}
+	<-s.release
+	return s.memCheckpointStore.StoreCheckpoint(ctx, cp)
+}
+
+// TestCommitter_WaitForCapacityCancelledOnLock verifies that WaitForCapacity returns the
+// context's error when the context is cancelled while it waits for a write to let go of
+// the lock, although the sequence fits the window.
+func TestCommitter_WaitForCapacityCancelledOnLock(t *testing.T) {
+	store := &heldStore{
+		memCheckpointStore: newMemCheckpointStore(),
+		writing:            make(chan struct{}),
+		release:            make(chan struct{}),
+	}
+	committer := subscription.NewCheckpointCommitter(store, "sub-lock", 1, 0)
+	committed := make(chan error, 1)
+	go func() { committed <- committer.Commit(context.Background(), 1, 1) }()
+	<-store.writing // the write holds the lock
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waited := make(chan error, 1)
+	go func() { waited <- committer.WaitForCapacity(ctx, 2) }()
+	time.Sleep(50 * time.Millisecond) // let it pass the first check and wait for the lock
+	cancel()
+	close(store.release)
+
+	if err := <-waited; !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForCapacity returned %v, want context.Canceled", err)
+	}
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // syncWriteKey marks the context of a write the test starts through Commit.
 type syncWriteKey struct{}
 

@@ -48,7 +48,9 @@ compare-and-swap.
 A worker that completes successfully after cancellation still acknowledges: the message was
 handled, and the checkpoint stays before any message that was dropped. `Send` does not call the
 handler once its context is cancelled. If the handler panics, `Send` drops the message, so
-`Pipe.Wait` (often deferred on the same goroutine) returns, and lets the panic go on.
+`Pipe.Wait` (often deferred on the same goroutine) returns, also when the handler deferred a part
+it will never end, and lets the panic go on. A part that still ends later neither settles the
+message nor releases `Wait` again.
 
 The settlement travels in the handler's context, so a message that middleware builds or copies
 (even from an earlier delivery) and passes on still belongs to the delivery, and only to it:
@@ -159,7 +161,10 @@ acknowledgements until `Close`.
 It goes through the same `Pipe`, with ack and nack closing over the resolved event. The KurrentDB
 client's `Ack`/`Nack` write to one gRPC stream and are not safe to call concurrently, so they are
 serialised with a mutex, the receive loop's ack of system events included. On shutdown it waits for the pipe before closing the subscription; dropped
-messages are redelivered by the server. Nack policy is unchanged (retry); #11 owns that.
+messages are redelivered by the server. The nack applies the subscription's failure strategy
+(#35) under the same mutex; when the strategy stops the subscription, the nack cancels the run
+with that error as its cause, as in catch-up, and `Start` returns it. The connection uses the run
+context, so a stop requested from a worker ends `Recv`.
 
 ## Conformance
 

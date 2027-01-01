@@ -230,7 +230,8 @@ func (c *CheckpointCommitter) WaitForCapacity(ctx context.Context, sequence uint
 		c.mu.Lock()
 	}
 	c.mu.Unlock()
-	return nil
+	// ctx can end while waiting for the lock, which a write may hold.
+	return ctx.Err()
 }
 
 // frontierLocked returns the highest sequence with none missing before it. Must be called

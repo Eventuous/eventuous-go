@@ -43,7 +43,8 @@ func NewPipe(handler EventHandler) *Pipe {
 // ctx is the subscription run's context: pass the same one to every Send of a run.
 // Asynchronous middleware runs its workers until it is cancelled.
 //
-// If the handler panics, the message is dropped and the panic goes on.
+// If the handler panics, the message is dropped, even while parts it deferred still run,
+// and the panic goes on.
 func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack NackFunc) {
 	p.pending.Add(1)
 	s := &settlement{pipe: p, msg: msg, ctx: ctx, ack: ack, nack: nack, release: p.pending.Done}
@@ -61,8 +62,10 @@ func (p *Pipe) Send(ctx context.Context, msg *ConsumeContext, ack AckFunc, nack 
 	returned := false
 	defer func() {
 		if !returned {
-			// Release Wait, which the panicking goroutine may be deferring, without settling.
+			// Release Wait, which the panicking goroutine may be deferring, without settling,
+			// also when a part it deferred never ends.
 			s.settled.Store(true)
+			s.releaseOnce()
 			done(nil)
 		}
 	}()
@@ -180,8 +183,9 @@ type settlement struct {
 	nack    NackFunc
 	release func()
 
-	workers atomic.Int32
-	settled atomic.Bool
+	workers  atomic.Int32
+	settled  atomic.Bool
+	released atomic.Bool
 }
 
 // end records that one worker is done with the message.
@@ -193,7 +197,7 @@ func (s *settlement) end(err error) {
 	if s.workers.Add(-1) != 0 {
 		return
 	}
-	defer s.release()
+	defer s.releaseOnce()
 
 	if !s.trySettle() || s.ack == nil {
 		return
@@ -229,6 +233,13 @@ func (s *settlement) join() bool {
 		if s.workers.CompareAndSwap(n, n+1) {
 			return true
 		}
+	}
+}
+
+// releaseOnce releases Wait for the message, the first time it is called.
+func (s *settlement) releaseOnce() {
+	if s.released.CompareAndSwap(false, true) {
+		s.release()
 	}
 }
 

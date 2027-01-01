@@ -833,34 +833,53 @@ func TestPipe_SingleGoroutineCompletesPastWindow(t *testing.T) {
 }
 
 // TestPipe_HandlerPanicReleasesWait verifies that a panicking handler drops its message,
-// so Wait returns, and that the panic still reaches the caller of Send.
+// so Wait returns, also when it deferred a part it never ends, and that the panic still
+// reaches the caller of Send. A part that ends later neither settles nor releases again.
 func TestPipe_HandlerPanicReleasesWait(t *testing.T) {
-	s := newSettlements()
-	pipe := subscription.NewPipe(subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
-		panic("boom")
-	}))
-
-	func() {
-		defer func() {
-			if r := recover(); r != "boom" {
-				t.Fatalf("recovered %v, want the handler's panic", r)
-			}
-		}()
-		pipe.Send(context.Background(), &subscription.ConsumeContext{Sequence: 1}, s.ack, s.nack)
-	}()
-
-	waited := make(chan struct{})
-	go func() {
-		pipe.Wait()
-		close(waited)
-	}()
-	select {
-	case <-waited:
-	case <-time.After(time.Second):
-		t.Fatal("Wait blocked after the handler panicked")
+	tests := []struct {
+		name      string
+		deferPart bool
+	}{
+		{name: "nothing deferred"},
+		{name: "part deferred", deferPart: true},
 	}
-	if s.ackCount() != 0 || len(s.nackErrors()) != 0 {
-		t.Fatalf("acked %v, nacked %v; want the message dropped", s.ackOrder(), s.nackErrors())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newSettlements()
+			var part func(error)
+			pipe := subscription.NewPipe(subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+				if tt.deferPart {
+					part = msg.Defer(ctx)
+				}
+				panic("boom")
+			}))
+
+			func() {
+				defer func() {
+					if r := recover(); r != "boom" {
+						t.Fatalf("recovered %v, want the handler's panic", r)
+					}
+				}()
+				pipe.Send(context.Background(), &subscription.ConsumeContext{Sequence: 1}, s.ack, s.nack)
+			}()
+
+			waited := make(chan struct{})
+			go func() {
+				pipe.Wait()
+				close(waited)
+			}()
+			select {
+			case <-waited:
+			case <-time.After(time.Second):
+				t.Fatal("Wait blocked after the handler panicked")
+			}
+			if part != nil {
+				part(nil) // would panic on a negative WaitGroup if it released again
+			}
+			if s.ackCount() != 0 || len(s.nackErrors()) != 0 {
+				t.Fatalf("acked %v, nacked %v; want the message dropped", s.ackOrder(), s.nackErrors())
+			}
+		})
 	}
 }
 
