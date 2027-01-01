@@ -489,9 +489,12 @@ func TestCommitter_NoTimerWriteAfterClose(t *testing.T) {
 	}
 }
 
+// errUntenanted rejects a write without a tenant, such as a Commit that finds the
+// interval already elapsed, so the position is left for the timer to write.
+var errUntenanted = errors.New("no tenant")
+
 // ctxStore records the contexts of writes that carry a tenant and waits for each to end
-// before returning its error. Other writes, such as a Commit that finds the interval
-// already elapsed, succeed at once.
+// before returning its error. Other writes fail with errUntenanted.
 type ctxStore struct {
 	calls chan context.Context
 }
@@ -502,7 +505,7 @@ func (s *ctxStore) GetCheckpoint(context.Context, string) (subscription.Checkpoi
 
 func (s *ctxStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
 	if ctx.Value(tenantKey{}) == nil {
-		return nil
+		return errUntenanted
 	}
 	s.calls <- ctx
 	<-ctx.Done()
@@ -522,7 +525,7 @@ func TestCommitter_TimerContext(t *testing.T) {
 		subscription.TimerContext(ctx),
 		subscription.OnCommitError(func(error) { reported.Add(1) }),
 	)
-	if err := committer.Commit(context.Background(), 1, 1); err != nil {
+	if err := committer.Commit(context.Background(), 1, 1); err != nil && !errors.Is(err, errUntenanted) {
 		t.Fatal(err)
 	}
 

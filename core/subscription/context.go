@@ -24,6 +24,4 @@ type ConsumeContext struct {
 	Sequence       uint64 // local sequence number within this subscription
 	Created        time.Time
 	SubscriptionID string
-
-	settlement *settlement // set by Pipe.Send; nil when the handler is called directly
 }

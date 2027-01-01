@@ -179,7 +179,7 @@ func (w *asyncWorker) send(ctx context.Context, msg *ConsumeContext) error {
 	// a Pipe, the first call's context stands for the run.
 	var pipe *Pipe
 	life := ctx
-	if s := settlementOf(ctx, msg); s != nil {
+	if s := settlementFrom(ctx); s != nil {
 		pipe, life = s.pipe, s.ctx
 	}
 
@@ -218,11 +218,12 @@ func (r *workerRun) enqueue(ctx context.Context, work asyncWork) error {
 	return err
 }
 
-// runFor returns the run of pipe, starting one that lasts as long as life if there is none.
+// runFor returns the run of pipe, starting one that lasts as long as life if there is
+// none or its run has ended.
 func (w *asyncWorker) runFor(pipe *Pipe, life context.Context) *workerRun {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if r, ok := w.runs[pipe]; ok {
+	if r, ok := w.runs[pipe]; ok && r.life.Err() == nil {
 		return r
 	}
 	r := &workerRun{pipe: pipe, life: life, queue: make(chan asyncWork, w.buffer)}
@@ -256,9 +257,12 @@ func (w *asyncWorker) start(r *workerRun) {
 	}
 	go func() {
 		<-r.life.Done()
-		// Out of the map first, so a sender that finds it closed starts a new run.
+		// Out of the map first, so a sender that finds it closed starts a new run, unless
+		// one has already replaced it.
 		w.mu.Lock()
-		delete(w.runs, r.pipe)
+		if w.runs[r.pipe] == r {
+			delete(w.runs, r.pipe)
+		}
 		w.mu.Unlock()
 
 		r.mu.Lock()

@@ -943,116 +943,206 @@ func TestPipe_RunStopReachesDetachedHandlerContext(t *testing.T) {
 // TestPipe_ReplacedMessageStaysTracked verifies that a message middleware builds and
 // passes on to asynchronous middleware still belongs to the delivery: the delivery is not
 // acknowledged before the worker is done, it fails when the worker fails, and the
-// callbacks get the message the pipe received.
+// callbacks get the message the pipe received. That holds also for a copy of a message
+// from an earlier, settled delivery.
 func TestPipe_ReplacedMessageStaysTracked(t *testing.T) {
-	var (
-		mu     sync.Mutex
-		acked  int
-		failed []*subscription.ConsumeContext
-	)
-	ack := func(context.Context, *subscription.ConsumeContext) error {
-		mu.Lock()
-		acked++
-		mu.Unlock()
-		return nil
-	}
-	nacked := make(chan struct{})
-	nack := func(_ context.Context, msg *subscription.ConsumeContext, _ error) {
-		mu.Lock()
-		failed = append(failed, msg)
-		mu.Unlock()
-		close(nacked)
+	var earlier subscription.ConsumeContext
+	tests := []struct {
+		name    string
+		replace func(msg *subscription.ConsumeContext) *subscription.ConsumeContext
+	}{
+		{"new message", func(msg *subscription.ConsumeContext) *subscription.ConsumeContext {
+			return &subscription.ConsumeContext{Sequence: msg.Sequence, Stream: msg.Stream}
+		}},
+		{"copy of an earlier delivery", func(msg *subscription.ConsumeContext) *subscription.ConsumeContext {
+			cp := earlier
+			cp.Sequence = msg.Sequence
+			return &cp
+		}},
 	}
 
-	release := make(chan struct{})
-	replace := func(next subscription.EventHandler) subscription.EventHandler {
-		return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
-			return next.HandleEvent(ctx, &subscription.ConsumeContext{Sequence: msg.Sequence, Stream: msg.Stream})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				acked  []*subscription.ConsumeContext
+				failed []*subscription.ConsumeContext
+			)
+			ack := func(_ context.Context, msg *subscription.ConsumeContext) error {
+				mu.Lock()
+				acked = append(acked, msg)
+				mu.Unlock()
+				return nil
+			}
+			nacked := make(chan struct{}, 1)
+			nack := func(_ context.Context, msg *subscription.ConsumeContext, _ error) {
+				mu.Lock()
+				failed = append(failed, msg)
+				mu.Unlock()
+				nacked <- struct{}{}
+			}
+
+			release := make(chan struct{})
+			replace := func(next subscription.EventHandler) subscription.EventHandler {
+				return subscription.HandlerFunc(func(ctx context.Context, msg *subscription.ConsumeContext) error {
+					if msg.Sequence == 1 {
+						return next.HandleEvent(ctx, msg)
+					}
+					return next.HandleEvent(ctx, tt.replace(msg))
+				})
+			}
+			pipe := subscription.NewPipe(subscription.Chain(
+				subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+					if msg.Sequence == 1 {
+						return nil
+					}
+					<-release
+					return errors.New("boom")
+				}),
+				replace,
+				subscription.WithConcurrency(1),
+			))
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			// Sequence 1 is handled and acknowledged first, and serves as the earlier delivery.
+			first := &subscription.ConsumeContext{Sequence: 1}
+			pipe.Send(ctx, first, ack, nack)
+			deadline := time.After(time.Second)
+			for {
+				mu.Lock()
+				n := len(acked)
+				mu.Unlock()
+				if n == 1 {
+					break
+				}
+				select {
+				case <-deadline:
+					t.Fatal("first delivery not acknowledged")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			earlier = *first
+
+			msg := &subscription.ConsumeContext{Sequence: 2}
+			pipe.Send(ctx, msg, ack, nack)
+			mu.Lock()
+			early := len(acked)
+			mu.Unlock()
+			if early != 1 {
+				t.Fatal("delivery acknowledged while the worker still held it")
+			}
+			close(release)
+			select {
+			case <-nacked:
+			case <-time.After(time.Second):
+				t.Fatal("delivery not failed after the worker failed")
+			}
+			cancel()
+			pipe.Wait()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(acked) != 1 || acked[0] != first || len(failed) != 1 || failed[0] != msg {
+				t.Fatalf("acked %v, failed %v; want the first acknowledged and the second failed", acked, failed)
+			}
 		})
-	}
-	pipe := subscription.NewPipe(subscription.Chain(
-		subscription.HandlerFunc(func(context.Context, *subscription.ConsumeContext) error {
-			<-release
-			return errors.New("boom")
-		}),
-		replace,
-		subscription.WithConcurrency(1),
-	))
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	msg := &subscription.ConsumeContext{Sequence: 1}
-	pipe.Send(ctx, msg, ack, nack)
-
-	mu.Lock()
-	early := acked
-	mu.Unlock()
-	if early != 0 {
-		t.Fatal("delivery acknowledged while the worker still held it")
-	}
-	close(release)
-	select {
-	case <-nacked:
-	case <-time.After(time.Second):
-		t.Fatal("delivery not failed after the worker failed")
-	}
-	cancel()
-	pipe.Wait()
-
-	mu.Lock()
-	defer mu.Unlock()
-	if acked != 0 || len(failed) != 1 || failed[0] != msg {
-		t.Fatalf("acked %d, failed %v; want one failure of the received message", acked, failed)
 	}
 }
 
 // TestPartitioning_DirectCallsKeepKeyOrder verifies that, called without a Pipe,
-// WithPartitioning still hands same-key events to one worker, in order.
+// WithPartitioning still hands same-key events to one worker at a time, in order, also
+// when asynchronous middleware after it hands them off again.
 func TestPartitioning_DirectCallsKeepKeyOrder(t *testing.T) {
-	var (
-		mu    sync.Mutex
-		order []uint64
-	)
-	var running, peak atomic.Int32
-	handled := make(chan struct{}, 20)
+	tests := []struct {
+		name string
+		mw   []subscription.Middleware
+	}{
+		{"partitioning", []subscription.Middleware{subscription.WithPartitioning(2, nil)}},
+		{"partitioning then concurrency", []subscription.Middleware{
+			subscription.WithPartitioning(2, nil),
+			subscription.WithConcurrency(2),
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu    sync.Mutex
+				order []uint64
+			)
+			var running, peak atomic.Int32
+			handled := make(chan struct{}, 20)
+			handler := subscription.Chain(
+				subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+					recordPeak(&peak, running.Add(1))
+					time.Sleep(time.Millisecond)
+					mu.Lock()
+					order = append(order, msg.Sequence)
+					mu.Unlock()
+					running.Add(-1)
+					handled <- struct{}{}
+					return nil
+				}),
+				tt.mw...,
+			)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			for seq := uint64(1); seq <= 20; seq++ {
+				if err := handler.HandleEvent(ctx, &subscription.ConsumeContext{Sequence: seq, Stream: "s-1"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range 20 {
+				select {
+				case <-handled:
+				case <-time.After(5 * time.Second):
+					t.Fatal("timeout waiting for events")
+				}
+			}
+
+			if p := peak.Load(); p != 1 {
+				t.Fatalf("peak concurrency for one key = %d, want 1", p)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for i, seq := range order {
+				if seq != uint64(i+1) {
+					t.Fatalf("order = %v, want receive order", order)
+				}
+			}
+		})
+	}
+}
+
+// TestConcurrency_DirectCallAfterCancel verifies that, called without a Pipe, an event
+// sent right after the context of the previous call was cancelled is still handled.
+func TestConcurrency_DirectCallAfterCancel(t *testing.T) {
+	handled := make(chan uint64, 1)
 	handler := subscription.Chain(
 		subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
-			recordPeak(&peak, running.Add(1))
-			time.Sleep(time.Millisecond)
-			mu.Lock()
-			order = append(order, msg.Sequence)
-			mu.Unlock()
-			running.Add(-1)
-			handled <- struct{}{}
+			handled <- msg.Sequence
 			return nil
 		}),
-		subscription.WithPartitioning(2, nil),
+		subscription.WithConcurrency(1),
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	for seq := uint64(1); seq <= 20; seq++ {
-		if err := handler.HandleEvent(ctx, &subscription.ConsumeContext{Sequence: seq, Stream: "s-1"}); err != nil {
-			t.Fatal(err)
+	for seq := uint64(1); seq <= 50; seq++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := handler.HandleEvent(ctx, &subscription.ConsumeContext{Sequence: seq}); err != nil {
+			t.Fatalf("event %d: %v", seq, err)
 		}
-	}
-	for range 20 {
 		select {
-		case <-handled:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timeout waiting for events")
+		case got := <-handled:
+			if got != seq {
+				t.Fatalf("handled %d, want %d", got, seq)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("event %d not handled after the previous call's context was cancelled", seq)
 		}
-	}
-
-	if p := peak.Load(); p != 1 {
-		t.Fatalf("peak concurrency for one key = %d, want 1", p)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	for i, seq := range order {
-		if seq != uint64(i+1) {
-			t.Fatalf("order = %v, want receive order", order)
-		}
+		cancel()
 	}
 }
 
