@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -76,12 +77,39 @@ func (s *Persistent) Start(ctx context.Context) error {
 		strategy = s.defaultFailureStrategy(created)
 	}
 
+	// The run ends when ctx is cancelled or a failure strategy stops it, which cancels
+	// the connection so Recv returns.
+	runCtx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+
 	// Connect to the persistent subscription.
-	sub, err := s.connect(ctx)
+	sub, err := s.connect(runCtx)
 	if err != nil {
 		return fmt.Errorf("kurrentdb: persistent subscription %q: connect: %w", s.id, err)
 	}
 	defer sub.Close()
+
+	// Events are settled from the workers of asynchronous middleware, and the client's
+	// Ack and Nack are not safe to call concurrently.
+	var settleMu sync.Mutex
+	ack := func(resolved *kurrentdb.ResolvedEvent) {
+		settleMu.Lock()
+		defer settleMu.Unlock()
+		s.ack(sub, resolved)
+	}
+	fail := func(resolved *kurrentdb.ResolvedEvent, retryCount int, cause error) error {
+		settleMu.Lock()
+		defer settleMu.Unlock()
+		return s.fail(sub, strategy, resolved, retryCount, cause)
+	}
+
+	pipe := subscription.NewPipe(handler)
+	defer func() {
+		// Before sub.Close: events still being handled are dropped, not acked, and the
+		// server delivers them again.
+		stop(nil)
+		pipe.Wait()
+	}()
 
 	s.logger.Info("persistent subscription started",
 		"stream", s.streamName(),
@@ -93,10 +121,18 @@ func (s *Persistent) Start(ctx context.Context) error {
 	for {
 		event := sub.Recv()
 
-		if event.SubscriptionDropped != nil {
+		if runCtx.Err() != nil || event.SubscriptionDropped != nil {
+			// A failure strategy stopped the run, unless the caller's cancellation got
+			// there first.
+			if err := failure(runCtx); err != nil {
+				return err
+			}
 			// If context was cancelled, treat as clean shutdown.
 			if ctx.Err() != nil {
 				return nil
+			}
+			if event.SubscriptionDropped == nil {
+				return context.Cause(runCtx)
 			}
 			return fmt.Errorf("kurrentdb: persistent subscription %q: dropped: %w", s.id, event.SubscriptionDropped.Error)
 		}
@@ -114,13 +150,13 @@ func (s *Persistent) Start(ctx context.Context) error {
 		original := resolved.OriginalEvent()
 		recorded := resolved.Event
 		if recorded == nil {
-			s.ack(sub, resolved)
+			ack(resolved)
 			continue
 		}
 
 		// Skip system events (event types starting with $).
 		if strings.HasPrefix(recorded.EventType, "$") {
-			s.ack(sub, resolved)
+			ack(resolved)
 			continue
 		}
 
@@ -129,7 +165,7 @@ func (s *Persistent) Start(ctx context.Context) error {
 		if decodeErr != nil {
 			if !errors.Is(decodeErr, codec.ErrTypeNotRegistered) {
 				// The event can't be decoded: it fails the same way as a handler error.
-				if err := s.fail(sub, strategy, resolved, retryCount, fmt.Errorf("decode: %w", decodeErr)); err != nil {
+				if err := fail(resolved, retryCount, fmt.Errorf("decode: %w", decodeErr)); err != nil {
 					return err
 				}
 				continue
@@ -145,7 +181,7 @@ func (s *Persistent) Start(ctx context.Context) error {
 		var meta eventuous.Metadata
 		if len(recorded.UserMetadata) > 0 {
 			if err := json.Unmarshal(recorded.UserMetadata, &meta); err != nil {
-				if err := s.fail(sub, strategy, resolved, retryCount, fmt.Errorf("decode metadata: %w", err)); err != nil {
+				if err := fail(resolved, retryCount, fmt.Errorf("decode metadata: %w", err)); err != nil {
 					return err
 				}
 				continue
@@ -182,21 +218,18 @@ func (s *Persistent) Start(ctx context.Context) error {
 			SubscriptionID: s.id,
 		}
 
-		handleErr := handler.HandleEvent(ctx, consumeCtx)
-
-		// The subscription is stopping: don't ack or nack, the server delivers
-		// the event again.
-		if ctx.Err() != nil {
+		// The subscription is stopping when the handler ends with the run's cancellation:
+		// the pipe neither acks nor nacks, and the server delivers the event again.
+		onAck := func(context.Context, *subscription.ConsumeContext) error {
+			ack(resolved)
 			return nil
 		}
-
-		if handleErr != nil {
-			if err := s.fail(sub, strategy, resolved, retryCount, handleErr); err != nil {
-				return err
+		onNack := func(_ context.Context, _ *subscription.ConsumeContext, cause error) {
+			if err := fail(resolved, retryCount, cause); err != nil {
+				stop(&runFailure{err: err})
 			}
-			continue
 		}
-		s.ack(sub, resolved)
+		pipe.Send(runCtx, consumeCtx, onAck, onNack)
 	}
 }
 

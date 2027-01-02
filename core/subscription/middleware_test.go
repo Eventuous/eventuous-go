@@ -114,7 +114,6 @@ func TestWithConcurrency_LimitsConcurrency(t *testing.T) {
 	var (
 		active  atomic.Int64
 		maxSeen atomic.Int64
-		wg      sync.WaitGroup
 	)
 
 	slow := subscription.HandlerFunc(func(_ context.Context, _ *subscription.ConsumeContext) error {
@@ -131,143 +130,186 @@ func TestWithConcurrency_LimitsConcurrency(t *testing.T) {
 		return nil
 	})
 
-	handler := subscription.Chain(slow, subscription.WithConcurrency(limit))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
+	pipe := subscription.NewPipe(subscription.Chain(slow, subscription.WithConcurrency(limit)))
+	acks := newSettlements()
 	for i := range total {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			_ = handler.HandleEvent(context.Background(), makeMsg(eventuous.StreamName("stream-"+string(rune('A'+i)))))
-		}(i)
+		pipe.Send(ctx, makeMsg(eventuous.StreamName("stream-"+string(rune('A'+i)))), acks.ack, acks.nack)
 	}
-
-	wg.Wait()
+	acks.waitAcked(t, total)
 
 	if got := maxSeen.Load(); got > limit {
 		t.Errorf("max concurrent = %d, want <= %d", got, limit)
 	}
+	if got := maxSeen.Load(); got < limit {
+		t.Errorf("max concurrent = %d, want %d: events were not handled concurrently", got, limit)
+	}
+	cancel()
+	pipe.Wait()
 }
 
-// TestWithConcurrency_ReturnsHandlerError verifies that when the inner handler
-// returns an error, WithConcurrency propagates it to the caller rather than
-// swallowing it. This is critical for correct checkpointing and ack/nack:
-// a silently-dropped error means the subscription would ack an event that
+// TestWithConcurrency_FailsMessage verifies that an error from the inner handler fails
+// the message instead of acknowledging it. This is critical for correct checkpointing
+// and ack/nack: a silently-dropped error means the subscription would ack an event that
 // actually failed processing.
-func TestWithConcurrency_ReturnsHandlerError(t *testing.T) {
+func TestWithConcurrency_FailsMessage(t *testing.T) {
 	wantErr := errors.New("handler failed")
 
 	failing := subscription.HandlerFunc(func(_ context.Context, _ *subscription.ConsumeContext) error {
 		return wantErr
 	})
 
-	handler := subscription.Chain(failing, subscription.WithConcurrency(2))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	err := handler.HandleEvent(context.Background(), makeMsg("test-1"))
-	if !errors.Is(err, wantErr) {
-		t.Errorf("expected error %q, got %v", wantErr, err)
+	pipe := subscription.NewPipe(subscription.Chain(failing, subscription.WithConcurrency(2)))
+	acks := newSettlements()
+	pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack)
+	pipe.Wait()
+
+	if acks.ackCount() != 0 {
+		t.Errorf("failed message was acknowledged")
+	}
+	if errs := acks.nackErrors(); len(errs) != 1 || !errors.Is(errs[0], wantErr) {
+		t.Errorf("expected one nack with %q, got %v", wantErr, errs)
 	}
 }
 
-// TestWithConcurrency_BlocksUntilHandlerCompletes verifies that HandleEvent
-// does not return before the inner handler finishes. The old fire-and-forget
-// implementation returned nil immediately, which allowed the subscription to
-// checkpoint/ack before the handler had actually processed the event.
-func TestWithConcurrency_BlocksUntilHandlerCompletes(t *testing.T) {
+// TestWithConcurrency_ReturnsBeforeHandlerCompletes verifies that Send returns at
+// hand-off, and that the message is acknowledged only once the handler is done.
+func TestWithConcurrency_ReturnsBeforeHandlerCompletes(t *testing.T) {
+	release := make(chan struct{})
 	var handlerDone atomic.Bool
 
 	slow := subscription.HandlerFunc(func(_ context.Context, _ *subscription.ConsumeContext) error {
-		time.Sleep(50 * time.Millisecond)
+		<-release
 		handlerDone.Store(true)
 		return nil
 	})
 
-	handler := subscription.Chain(slow, subscription.WithConcurrency(1))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
-	err := handler.HandleEvent(context.Background(), makeMsg("test-1"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	pipe := subscription.NewPipe(subscription.Chain(slow, subscription.WithConcurrency(1)))
+	var ackedAfterHandler atomic.Bool
+	acked := make(chan struct{})
+	pipe.Send(ctx, makeMsg("test-1"), func(context.Context, *subscription.ConsumeContext) error {
+		ackedAfterHandler.Store(handlerDone.Load())
+		close(acked)
+		return nil
+	}, nil)
 
-	if !handlerDone.Load() {
-		t.Error("HandleEvent returned before the inner handler completed")
+	// Send returned while the handler is still blocked.
+	close(release)
+	<-acked
+	if !ackedAfterHandler.Load() {
+		t.Error("message was acknowledged before the handler completed")
 	}
+	cancel()
+	pipe.Wait()
 }
 
-// TestWithPartitioning_SameKeySamePartition verifies that events for the same stream
-// arrive at the inner handler in order.
-func TestWithPartitioning_SameKeySamePartition(t *testing.T) {
-	const numPartitions = 4
-	const eventsPerStream = 5
-
-	type arrival struct {
-		stream   eventuous.StreamName
-		sequence int
-	}
-
-	var (
-		mu       sync.Mutex
-		arrivals []arrival
-	)
-
-	inner := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
-		mu.Lock()
-		arrivals = append(arrivals, arrival{stream: msg.Stream, sequence: int(msg.Sequence)})
-		mu.Unlock()
+// TestWithConcurrency_BackPressure verifies that Send blocks once the buffer is full.
+func TestWithConcurrency_BackPressure(t *testing.T) {
+	release := make(chan struct{})
+	blocked := subscription.HandlerFunc(func(_ context.Context, _ *subscription.ConsumeContext) error {
+		<-release
 		return nil
 	})
-
-	handler := subscription.Chain(inner, subscription.WithPartitioning(numPartitions, nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Start the partitioned handler (it needs a context to run goroutines).
-	// We pass ctx via HandleEvent calls — the partitioner goroutines should
-	// start on first use or be started externally. Per the spec the middleware
-	// factory starts goroutines when the handler is created.
-	// Since Chain returns an EventHandler, we call it directly.
+	pipe := subscription.NewPipe(subscription.Chain(blocked, subscription.WithConcurrency(1)))
+	acks := newSettlements()
 
-	var wg sync.WaitGroup
-	streams := []eventuous.StreamName{"booking-123", "booking-456"}
+	// One in the handler, ten in the buffer.
+	sent := make(chan int, 20)
+	go func() {
+		for i := range 12 {
+			pipe.Send(ctx, makeMsg("test-1"), acks.ack, acks.nack)
+			sent <- i
+		}
+	}()
 
-	for seq := range eventsPerStream {
-		for _, s := range streams {
-			wg.Add(1)
-			s := s
-			seq := seq
-			go func() {
-				defer wg.Done()
-				msg := makeMsg(s)
-				msg.Sequence = uint64(seq)
-				_ = handler.HandleEvent(ctx, msg)
-			}()
+	deadline := time.After(time.Second)
+	for range 11 {
+		select {
+		case <-sent:
+		case <-deadline:
+			t.Fatal("Send blocked before the buffer was full")
 		}
 	}
-
-	wg.Wait()
-
-	// Verify ordering per stream.
-	seenPerStream := map[eventuous.StreamName][]int{}
-	for _, a := range arrivals {
-		seenPerStream[a.stream] = append(seenPerStream[a.stream], a.sequence)
+	select {
+	case <-sent:
+		t.Fatal("Send did not block with a full buffer")
+	case <-time.After(50 * time.Millisecond):
 	}
 
+	close(release)
+	select {
+	case <-sent:
+	case <-time.After(time.Second):
+		t.Fatal("Send stayed blocked after the handler was released")
+	}
+	acks.waitAcked(t, 12)
+	cancel()
+	pipe.Wait()
+}
+
+// TestWithPartitioning_SameKeySamePartition verifies that events for the same stream
+// arrive at the inner handler in order, while different streams are handled concurrently.
+func TestWithPartitioning_SameKeySamePartition(t *testing.T) {
+	const numPartitions = 4
+	const eventsPerStream = 5
+
+	var (
+		mu       sync.Mutex
+		arrivals = map[eventuous.StreamName][]uint64{}
+	)
+
+	inner := subscription.HandlerFunc(func(_ context.Context, msg *subscription.ConsumeContext) error {
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		arrivals[msg.Stream] = append(arrivals[msg.Stream], msg.Sequence)
+		mu.Unlock()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pipe := subscription.NewPipe(subscription.Chain(inner, subscription.WithPartitioning(numPartitions, nil)))
+	acks := newSettlements()
+
+	streams := []eventuous.StreamName{"booking-123", "booking-456"}
+	seq := uint64(0)
+	for range eventsPerStream {
+		for _, s := range streams {
+			seq++
+			msg := makeMsg(s)
+			msg.Sequence = seq
+			pipe.Send(ctx, msg, acks.ack, acks.nack)
+		}
+	}
+	acks.waitAcked(t, eventsPerStream*len(streams))
+	cancel()
+	pipe.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
 	for _, s := range streams {
-		seqs := seenPerStream[s]
+		seqs := arrivals[s]
 		if len(seqs) != eventsPerStream {
 			t.Errorf("stream %s: got %d events, want %d", s, len(seqs), eventsPerStream)
 			continue
 		}
-		// Since callers send concurrently the absolute order may differ, but
-		// events for the same stream must be delivered sequentially (no interleaving).
-		// We just verify all sequences are present.
-		seen := map[int]bool{}
-		for _, seq := range seqs {
-			seen[seq] = true
-		}
-		for i := range eventsPerStream {
-			if !seen[i] {
-				t.Errorf("stream %s: missing sequence %d, got %v", s, i, seqs)
+		for i := 1; i < len(seqs); i++ {
+			if seqs[i] < seqs[i-1] {
+				t.Errorf("stream %s: events out of order: %v", s, seqs)
+				break
 			}
 		}
 	}

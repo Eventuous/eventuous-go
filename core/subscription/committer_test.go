@@ -5,7 +5,9 @@ package subscription_test
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -225,5 +227,375 @@ func TestCommitter_OutOfOrder(t *testing.T) {
 	pos = store.getPosition("sub-5")
 	if pos == nil || *pos != 300 {
 		t.Errorf("after seq 2 fills gap: expected position 300, got %v", pos)
+	}
+}
+
+// failingOnceStore rejects its first write.
+type failingOnceStore struct {
+	*memCheckpointStore
+	failed atomic.Bool
+}
+
+func (s *failingOnceStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
+	if s.failed.CompareAndSwap(false, true) {
+		return errors.New("store unavailable")
+	}
+	return s.memCheckpointStore.StoreCheckpoint(ctx, cp)
+}
+
+// TestCommitter_IntervalKeepsTicking verifies that the interval flush keeps running after
+// a tick with nothing to store: the only write that can succeed here is a timer retry.
+func TestCommitter_IntervalKeepsTicking(t *testing.T) {
+	store := &failingOnceStore{memCheckpointStore: newMemCheckpointStore()}
+	committer := subscription.NewCheckpointCommitter(store, "sub-tick", 1000, 20*time.Millisecond)
+
+	// Let a tick pass with nothing to store.
+	time.Sleep(50 * time.Millisecond)
+
+	// The interval has elapsed, so this writes at once, and the write fails.
+	ctx := context.Background()
+	if err := committer.Commit(ctx, 7, 1); err == nil {
+		t.Fatal("expected the first write to fail")
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		if pos := store.getPosition("sub-tick"); pos != nil && *pos == 7 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("interval flush did not retry the position")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := committer.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCommitter_BatchCountsEveryEvent verifies that the batch size counts events, also
+// when one commit fills a gap and moves the frontier past several of them.
+func TestCommitter_BatchCountsEveryEvent(t *testing.T) {
+	store := newMemCheckpointStore()
+	committer := subscription.NewCheckpointCommitter(store, "sub-batch", 3, 0)
+	ctx := context.Background()
+
+	for _, seq := range []uint64{2, 3, 1} {
+		if err := committer.Commit(ctx, seq*10, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pos := store.getPosition("sub-batch")
+	if pos == nil || *pos != 30 {
+		t.Fatalf("checkpoint = %v, want 30 after a batch of 3 events", pos)
+	}
+}
+
+// TestCommitter_WaitForCapacity verifies that WaitForCapacity blocks an event too far
+// past the frontier, also while the events before it are still being handled and none was
+// committed, gives up when its context ends, and returns once the frontier moves, while
+// Commit itself never blocks.
+func TestCommitter_WaitForCapacity(t *testing.T) {
+	store := newMemCheckpointStore()
+	committer := subscription.NewCheckpointCommitter(store, "sub-window", 1, 0)
+	ctx := context.Background()
+
+	// Nothing handled yet: the window holds sequences 1 to 1000.
+	if err := committer.WaitForCapacity(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- committer.WaitForCapacity(ctx, 1001) }()
+	select {
+	case err := <-waited:
+		t.Fatalf("WaitForCapacity returned %v past the window with nothing committed", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Sequence 1 is missing: positions past the window are still taken.
+	for seq := uint64(2); seq <= 1002; seq++ {
+		if err := committer.Commit(ctx, seq, seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-waited:
+		t.Fatalf("WaitForCapacity returned %v behind a gap", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := committer.WaitForCapacity(cancelled, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForCapacity with a cancelled context returned %v", err)
+	}
+
+	if err := committer.Commit(ctx, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitForCapacity stayed blocked after the gap was filled")
+	}
+	if pos := store.getPosition("sub-window"); pos == nil || *pos != 1002 {
+		t.Fatalf("checkpoint = %v, want 1002", pos)
+	}
+}
+
+// heldStore blocks every write until release is closed, and signals when one starts.
+type heldStore struct {
+	*memCheckpointStore
+	writing chan struct{}
+	release chan struct{}
+}
+
+func (s *heldStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
+	s.writing <- struct{}{}
+	<-s.release
+	return s.memCheckpointStore.StoreCheckpoint(ctx, cp)
+}
+
+// TestCommitter_WaitForCapacityCancelledOnLock verifies that WaitForCapacity returns the
+// context's error when the context is cancelled while it waits for a write to let go of
+// the lock, although the sequence fits the window.
+func TestCommitter_WaitForCapacityCancelledOnLock(t *testing.T) {
+	store := &heldStore{
+		memCheckpointStore: newMemCheckpointStore(),
+		writing:            make(chan struct{}),
+		release:            make(chan struct{}),
+	}
+	committer := subscription.NewCheckpointCommitter(store, "sub-lock", 1, 0)
+	committed := make(chan error, 1)
+	go func() { committed <- committer.Commit(context.Background(), 1, 1) }()
+	<-store.writing // the write holds the lock
+
+	ctx, cancel := context.WithCancel(context.Background())
+	waited := make(chan error, 1)
+	go func() { waited <- committer.WaitForCapacity(ctx, 2) }()
+	time.Sleep(50 * time.Millisecond) // let it pass the first check and wait for the lock
+	cancel()
+	close(store.release)
+
+	if err := <-waited; !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForCapacity returned %v, want context.Canceled", err)
+	}
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// syncWriteKey marks the context of a write the test starts through Commit.
+type syncWriteKey struct{}
+
+// stuckStore blocks every write until its context ends, counts writes, and signals timer
+// writes separately from writes the test started.
+type stuckStore struct {
+	*memCheckpointStore
+	writes       atomic.Int32
+	timerWriting chan struct{}
+}
+
+func (s *stuckStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
+	s.writes.Add(1)
+	if ctx.Value(syncWriteKey{}) == nil {
+		select {
+		case s.timerWriting <- struct{}{}:
+		default:
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestCommitter_CloseCancelsTimerWrite verifies that Close is not held by a stuck write
+// the interval timer started, and that the cancelled write is not reported as an error.
+func TestCommitter_CloseCancelsTimerWrite(t *testing.T) {
+	store := &stuckStore{memCheckpointStore: newMemCheckpointStore(), timerWriting: make(chan struct{}, 1)}
+	var reported atomic.Int32
+	committer := subscription.NewCheckpointCommitter(store, "sub-stuck", 1000, 20*time.Millisecond,
+		subscription.OnCommitError(func(error) { reported.Add(1) }),
+	)
+
+	// If the interval has already passed, Commit writes at once; bound that write so the
+	// position stays pending for the timer either way.
+	commitCtx, cancelCommit := context.WithTimeout(context.WithValue(context.Background(), syncWriteKey{}, true), 10*time.Millisecond)
+	defer cancelCommit()
+	_ = committer.Commit(commitCtx, 7, 1)
+
+	select {
+	case <-store.timerWriting:
+	case <-time.After(time.Second):
+		t.Fatal("timer did not start a write")
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.WithValue(context.Background(), syncWriteKey{}, true), 100*time.Millisecond)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- committer.Close(closeCtx) }()
+	select {
+	case err := <-closed:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close returned %v, want its own deadline from the stuck final write", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close was held by the stuck timer write")
+	}
+	if n := reported.Load(); n != 0 {
+		t.Errorf("%d errors reported for writes Close cancelled", n)
+	}
+}
+
+// TestCommitter_ReportsTimerWriteError verifies that a failed timer write reaches
+// OnCommitError, as no caller receives it.
+func TestCommitter_ReportsTimerWriteError(t *testing.T) {
+	storeErr := errors.New("store unavailable")
+	store := &failingStore{memCheckpointStore: newMemCheckpointStore(), err: storeErr}
+	reported := make(chan error, 10)
+	committer := subscription.NewCheckpointCommitter(store, "sub-report", 1000, 10*time.Millisecond,
+		subscription.OnCommitError(func(err error) { reported <- err }),
+	)
+	defer func() { _ = committer.Close(context.Background()) }()
+
+	// Before the interval passes, so the write is left to the timer.
+	if err := committer.Commit(context.Background(), 7, 1); err != nil && !errors.Is(err, storeErr) {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-reported:
+		if !errors.Is(err, storeErr) {
+			t.Fatalf("reported %v, want %v", err, storeErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timer write error was not reported")
+	}
+}
+
+// failingStore rejects every write.
+type failingStore struct {
+	*memCheckpointStore
+	err error
+}
+
+func (s *failingStore) StoreCheckpoint(context.Context, subscription.Checkpoint) error {
+	return s.err
+}
+
+// gatedStore blocks its first write until that write's context ends, and counts writes
+// that start with their context already done.
+type gatedStore struct {
+	*memCheckpointStore
+	first      atomic.Bool
+	lateWrites atomic.Int32
+}
+
+func (s *gatedStore) StoreCheckpoint(ctx context.Context, cp subscription.Checkpoint) error {
+	if ctx.Err() != nil {
+		s.lateWrites.Add(1)
+		return ctx.Err()
+	}
+	if s.first.CompareAndSwap(false, true) {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return s.memCheckpointStore.StoreCheckpoint(ctx, cp)
+}
+
+// TestCommitter_NoTimerWriteAfterClose verifies that a timer callback that was waiting
+// for the lock when Close started does not start a write.
+func TestCommitter_NoTimerWriteAfterClose(t *testing.T) {
+	store := &gatedStore{memCheckpointStore: newMemCheckpointStore()}
+	committer := subscription.NewCheckpointCommitter(store, "sub-closed", 1, 5*time.Millisecond)
+
+	// Commit's write holds the lock until commitCtx ends.
+	commitCtx, releaseCommit := context.WithCancel(context.Background())
+	committed := make(chan struct{})
+	go func() {
+		_ = committer.Commit(commitCtx, 7, 1)
+		close(committed)
+	}()
+	time.Sleep(20 * time.Millisecond) // the timer fires and waits for the lock
+
+	closed := make(chan error, 1)
+	go func() { closed <- committer.Close(context.Background()) }()
+	time.Sleep(20 * time.Millisecond) // Close has cancelled timer writes and waits for the lock
+
+	releaseCommit()
+	<-committed
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := store.lateWrites.Load(); n != 0 {
+		t.Fatalf("%d timer writes started after Close began", n)
+	}
+	if pos := store.getPosition("sub-closed"); pos == nil || *pos != 7 {
+		t.Fatalf("checkpoint = %v, want 7 from Close's flush", pos)
+	}
+}
+
+// errUntenanted rejects a write without a tenant, such as a Commit that finds the
+// interval already elapsed, so the position is left for the timer to write.
+var errUntenanted = errors.New("no tenant")
+
+// ctxStore records the contexts of writes that carry a tenant and waits for each to end
+// before returning its error. Other writes fail with errUntenanted.
+type ctxStore struct {
+	calls chan context.Context
+}
+
+func (s *ctxStore) GetCheckpoint(context.Context, string) (subscription.Checkpoint, error) {
+	return subscription.Checkpoint{}, nil
+}
+
+func (s *ctxStore) StoreCheckpoint(ctx context.Context, _ subscription.Checkpoint) error {
+	if ctx.Value(tenantKey{}) == nil {
+		return errUntenanted
+	}
+	s.calls <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+type tenantKey struct{}
+
+// TestCommitter_TimerContext verifies that timer writes keep the values of the context
+// given with TimerContext and are cancelled with it, without reporting an error.
+func TestCommitter_TimerContext(t *testing.T) {
+	store := &ctxStore{calls: make(chan context.Context, 1)}
+	var reported atomic.Int32
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), tenantKey{}, "t-1"))
+	defer cancel()
+	committer := subscription.NewCheckpointCommitter(store, "sub-timer-ctx", 100, 10*time.Millisecond,
+		subscription.TimerContext(ctx),
+		subscription.OnCommitError(func(error) { reported.Add(1) }),
+	)
+	if err := committer.Commit(context.Background(), 1, 1); err != nil && !errors.Is(err, errUntenanted) {
+		t.Fatal(err)
+	}
+
+	var writeCtx context.Context
+	select {
+	case writeCtx = <-store.calls:
+	case <-time.After(time.Second):
+		t.Fatal("no timer write")
+	}
+	if v := writeCtx.Value(tenantKey{}); v != "t-1" {
+		t.Fatalf("timer write context value = %v, want t-1", v)
+	}
+
+	cancel()
+	select {
+	case <-writeCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("timer write not cancelled with the context")
+	}
+	// The lock is free again once the cancelled write returns.
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancelFlush()
+	_ = committer.Close(flushCtx)
+	if n := reported.Load(); n != 0 {
+		t.Fatalf("reported %d errors for a cancelled timer write", n)
 	}
 }

@@ -261,28 +261,39 @@ func TestPersistent_FailureStrategy(t *testing.T) {
 		}
 	})
 
-	t.Run("stop returns the error from Start", func(t *testing.T) {
-		stream := eventuous.NewStreamName("PersistStop", uuid.New().String())
-		appendTestEvents(t, s, stream, 1)
-		group := "group-" + uuid.New().String()
+	// With WithConcurrency the failure is settled on a worker, which has to stop the run.
+	stopTests := []struct {
+		name       string
+		middleware []subscription.Middleware
+	}{
+		{name: "stop returns the error from Start"},
+		{name: "stop from a worker returns the error from Start", middleware: []subscription.Middleware{subscription.WithConcurrency(2)}},
+	}
+	for _, tt := range stopTests {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := eventuous.NewStreamName("PersistStop", uuid.New().String())
+			appendTestEvents(t, s, stream, 1)
+			group := "group-" + uuid.New().String()
 
-		sub := kdb.NewPersistent(client, c, group,
-			kdb.PersistentFromStream(stream),
-			kdb.PersistentWithHandler(&failingHandler{failStream: stream}),
-			kdb.PersistentWithFailureStrategy(func(error, int) kdb.FailureAction { return kdb.FailureStop }),
-		)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		errCh := make(chan error, 1)
-		go func() { errCh <- sub.Start(ctx) }()
+			sub := kdb.NewPersistent(client, c, group,
+				kdb.PersistentFromStream(stream),
+				kdb.PersistentWithHandler(&failingHandler{failStream: stream}),
+				kdb.PersistentWithMiddleware(tt.middleware...),
+				kdb.PersistentWithFailureStrategy(func(error, int) kdb.FailureAction { return kdb.FailureStop }),
+			)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() { errCh <- sub.Start(ctx) }()
 
-		select {
-		case err := <-errCh:
-			if !errors.Is(err, errPoison) {
-				t.Fatalf("expected Start to return the handler error, got %v", err)
+			select {
+			case err := <-errCh:
+				if !errors.Is(err, errPoison) {
+					t.Fatalf("expected Start to return the handler error, got %v", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("Start did not stop")
 			}
-		case <-time.After(15 * time.Second):
-			t.Fatal("Start did not stop")
-		}
-	})
+		})
+	}
 }
