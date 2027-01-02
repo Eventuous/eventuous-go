@@ -29,6 +29,7 @@ func RunAll(t *testing.T, s store.EventStore) {
 	t.Run("StreamExists", func(t *testing.T) { TestStreamExists(t, s) })
 	t.Run("DeleteStream", func(t *testing.T) { TestDeleteStream(t, s) })
 	t.Run("TruncateStream", func(t *testing.T) { TestTruncateStream(t, s) })
+	t.Run("LoadState", func(t *testing.T) { TestLoadState(t, s) })
 }
 
 // TestEvent is a simple payload for conformance tests.

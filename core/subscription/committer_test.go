@@ -100,10 +100,14 @@ func TestCommitter_CommitsOnInterval(t *testing.T) {
 		t.Errorf("immediate after commit: expected no checkpoint, got %d", *pos)
 	}
 
-	// Wait for interval to fire
-	time.Sleep(100 * time.Millisecond)
-
-	pos := store.getPosition("sub-2")
+	// Wait for the interval timer to flush. Poll with a deadline rather than
+	// sleeping a fixed time: under -race and load the timer can fire late.
+	var pos *uint64
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if pos = store.getPosition("sub-2"); pos != nil {
+			break
+		}
+	}
 	if pos == nil {
 		t.Fatal("after interval: expected checkpoint, got nil")
 	}

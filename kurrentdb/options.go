@@ -104,6 +104,7 @@ type persistentConfig struct {
 	startFromAll    kurrentdb.AllPosition         // for $all only
 	maxRetryCount   int32
 	messageTimeout  time.Duration
+	resolveLinkTos  bool
 	failureStrategy FailureStrategy
 }
 
@@ -152,6 +153,15 @@ func PersistentWithMiddleware(mw ...subscription.Middleware) PersistentOption {
 func PersistentWithBufferSize(size int) PersistentOption {
 	return func(c *persistentConfig) {
 		c.bufferSize = uint32(size)
+	}
+}
+
+// PersistentWithResolveLinkTos controls whether link events are resolved to
+// their targets. It applies when the subscription group is created; an
+// existing group keeps the setting it was created with.
+func PersistentWithResolveLinkTos(resolve bool) PersistentOption {
+	return func(c *persistentConfig) {
+		c.resolveLinkTos = resolve
 	}
 }
 

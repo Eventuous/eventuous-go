@@ -25,6 +25,8 @@ func setupClient(t *testing.T) *kurrentdb.Client {
 			"EVENTSTORE_ENABLE_ATOM_PUB_OVER_HTTP": "true",
 			"EVENTSTORE_MEM_DB":                    "true",
 			"EVENTSTORE_RUN_PROJECTIONS":           "All",
+			// $by_category writes the $ce- streams the link tests read.
+			"EVENTSTORE_START_STANDARD_PROJECTIONS": "true",
 		},
 		WaitingFor: wait.ForHTTP("/health/live").WithPort("2113/tcp").WithStatusCodeMatcher(func(status int) bool {
 			return status == 204

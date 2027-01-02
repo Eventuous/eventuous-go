@@ -93,6 +93,11 @@ func (s *Store) AppendEvents(
 
 // ReadEvents reads up to count events from the stream starting at the given
 // stream position, in forward order.
+//
+// Links are resolved to the events they point to, and links to deleted
+// events are skipped. The number of events returned from a stream of links
+// therefore does not match its revision, so a stream of links should not be
+// loaded with store.LoadState or store.LoadAggregate to append to it.
 func (s *Store) ReadEvents(
 	ctx context.Context,
 	stream eventuous.StreamName,
@@ -132,22 +137,60 @@ func (s *Store) ReadEventsBackwards(
 }
 
 // readStream is the shared implementation for forward and backward reads.
+// Links are resolved: a link to a deleted event is skipped, and reading
+// continues past it so that up to count events are still returned. Positions
+// of returned events can therefore have gaps.
 func (s *Store) readStream(
 	ctx context.Context,
 	stream eventuous.StreamName,
 	opts kurrentdb.ReadStreamOptions,
 	count uint64,
 ) ([]store.StreamEvent, error) {
+	opts.ResolveLinkTos = true
+
+	var result []store.StreamEvent
+
+	for {
+		want := count - uint64(len(result))
+		page, read, last, err := s.readPage(ctx, stream, opts, want)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, page...)
+
+		// Done when the stream ended or nothing was skipped.
+		if read < want || uint64(len(page)) == read {
+			return result, nil
+		}
+
+		if opts.Direction == kurrentdb.Backwards {
+			if last == 0 {
+				return result, nil
+			}
+			opts.From = kurrentdb.Revision(last - 1)
+		} else {
+			opts.From = kurrentdb.Revision(last + 1)
+		}
+	}
+}
+
+// readPage reads up to count records and decodes them. It returns the
+// decoded events, the number of records read and the stream position of the
+// last record read.
+func (s *Store) readPage(
+	ctx context.Context,
+	stream eventuous.StreamName,
+	opts kurrentdb.ReadStreamOptions,
+	count uint64,
+) (result []store.StreamEvent, read uint64, last uint64, err error) {
 	rs, err := s.client.ReadStream(ctx, string(stream), opts, count)
 	if err != nil {
 		if isStreamNotFound(err) {
-			return nil, fmt.Errorf("%w: %q", eventuous.ErrStreamNotFound, stream)
+			return nil, 0, 0, fmt.Errorf("%w: %q", eventuous.ErrStreamNotFound, stream)
 		}
-		return nil, fmt.Errorf("kurrentdb: read stream %q: %w", stream, err)
+		return nil, 0, 0, fmt.Errorf("kurrentdb: read stream %q: %w", stream, err)
 	}
 	defer rs.Close()
-
-	var result []store.StreamEvent
 
 	for {
 		resolved, err := rs.Recv()
@@ -156,22 +199,30 @@ func (s *Store) readStream(
 		}
 		if err != nil {
 			if isStreamNotFound(err) {
-				return nil, fmt.Errorf("%w: %q", eventuous.ErrStreamNotFound, stream)
+				return nil, 0, 0, fmt.Errorf("%w: %q", eventuous.ErrStreamNotFound, stream)
 			}
-			return nil, fmt.Errorf("kurrentdb: recv from stream %q: %w", stream, err)
+			return nil, 0, 0, fmt.Errorf("kurrentdb: recv from stream %q: %w", stream, err)
 		}
 
-		recorded := resolved.OriginalEvent()
+		// For a link, decode the linked event and keep the link's position in
+		// the stream being read. Skip a link whose target was deleted.
+		original := resolved.OriginalEvent()
+		read++
+		last = original.EventNumber
+		recorded := resolved.Event
+		if recorded == nil {
+			continue
+		}
 
 		payload, err := s.codec.Decode(recorded.Data, recorded.EventType)
 		if err != nil {
-			return nil, fmt.Errorf("kurrentdb: decode event %q at position %d: %w", recorded.EventType, recorded.EventNumber, err)
+			return nil, 0, 0, fmt.Errorf("kurrentdb: decode event %q at position %d: %w", recorded.EventType, recorded.EventNumber, err)
 		}
 
 		var meta eventuous.Metadata
 		if len(recorded.UserMetadata) > 0 {
 			if err := json.Unmarshal(recorded.UserMetadata, &meta); err != nil {
-				return nil, fmt.Errorf("kurrentdb: unmarshal metadata at position %d: %w", recorded.EventNumber, err)
+				return nil, 0, 0, fmt.Errorf("kurrentdb: unmarshal metadata at position %d: %w", recorded.EventNumber, err)
 			}
 		}
 
@@ -181,19 +232,19 @@ func (s *Store) readStream(
 			Payload:     payload,
 			Metadata:    meta,
 			ContentType: recorded.ContentType,
-			Position:    int64(recorded.EventNumber),
+			Position:    int64(original.EventNumber),
 			Created:     recorded.CreatedDate,
 		}
 		if resolved.Commit != nil {
 			se.GlobalPosition = *resolved.Commit
 		} else {
-			se.GlobalPosition = recorded.Position.Commit
+			se.GlobalPosition = original.Position.Commit
 		}
 
 		result = append(result, se)
 	}
 
-	return result, nil
+	return result, read, last, nil
 }
 
 // StreamExists returns true if the stream exists and has at least one event.

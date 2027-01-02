@@ -176,7 +176,14 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 		}
 
 		resolved := event.EventAppeared
-		recorded := resolved.OriginalEvent()
+		// The original event carries the position in the subscribed stream: it
+		// is the link when links are resolved. The payload comes from the
+		// linked event, which is nil when the link target was deleted.
+		original := resolved.OriginalEvent()
+		recorded := resolved.Event
+		if recorded == nil {
+			continue
+		}
 
 		// Skip system events (event types starting with $).
 		if strings.HasPrefix(recorded.EventType, "$") {
@@ -208,15 +215,15 @@ func (s *CatchUp) Start(ctx context.Context) (err error) {
 		// Determine position and global position.
 		var position, globalPosition uint64
 		if s.config.stream != nil {
-			position = recorded.EventNumber
+			position = original.EventNumber
 			if resolved.Commit != nil {
 				globalPosition = *resolved.Commit
 			} else {
-				globalPosition = recorded.Position.Commit
+				globalPosition = original.Position.Commit
 			}
 		} else {
-			position = recorded.EventNumber
-			globalPosition = recorded.Position.Commit
+			position = original.EventNumber
+			globalPosition = original.Position.Commit
 		}
 
 		seq := sequence.Add(1)
